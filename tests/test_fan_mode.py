@@ -25,6 +25,11 @@ class FanModeTests(unittest.TestCase):
                     "fan1 actual=2000 target=2000 min=2000 max=6000 "
                     "mode=manual mode_key=%s\n"
                 ) % (mode_key, mode_key.replace("F0", "F1"))
+            elif args == ("status",):
+                output = ("fans=2 ftst=0\nfan0 actual=%.0f target=%.0f mode=%d\n"
+                          "fan1 actual=%.0f target=%.0f mode=%d\n") % (
+                    hardware["rpm"], hardware["rpm"], hardware["mode"],
+                    hardware["rpm"], hardware["rpm"], hardware["mode"])
             elif args[0] == "get":
                 if args[1] == mode_key:
                     output = "%s type=ui8  size=1 value=%.1f\n" % (
@@ -56,22 +61,26 @@ class FanModeTests(unittest.TestCase):
         )
         return f, hardware, statuses
 
-    def test_system_reclaim_clears_stale_manual_status(self):
+    def test_system_reclaim_clears_stale_controller_state(self):
+        """被系统收回后，控制器内部状态必须清零重来（不带着旧积分/旧转速继续算）。"""
         for key in ("F0Md", "F0md"):
             with self.subTest(mode_key=key):
                 f, hardware, statuses = self.controller(key)
-                hardware["mode"] = 0
-                f.control_tick(55.0)
+                f.state.update(integ=900.0, rpm=5000.0, written=5000.0)
+                hardware.update(mode=0, rpm=0.0)
+                f.control_tick(40.0)             # 温度低于接管门槛：认账后保持待命
                 self.assertFalse(f.state["manual"])
                 self.assertEqual(f.state["written"], 0.0)
+                self.assertEqual(f.state["integ"], 0.0)
                 self.assertEqual(statuses[-1], "auto")
 
-    def test_smart_control_reengages_after_system_reclaim(self):
+    def test_smart_control_reengages_in_same_tick_after_system_reclaim(self):
+        """2.8.0：每拍对账，发现被收回的同一拍就重新接管（旧版要等最多 60 秒）。"""
         for key in ("F0Md", "F0md"):
             with self.subTest(mode_key=key):
                 f, hardware, statuses = self.controller(key)
+                f.state["ticks"] = 0             # 不依赖"每 20 拍复核"的时机
                 hardware["mode"] = 0
-                f.control_tick(55.0)
                 f.control_tick(55.0)
                 self.assertEqual(hardware["mode"], 1)
                 self.assertTrue(f.state["manual"])
@@ -88,6 +97,8 @@ class FanModeTests(unittest.TestCase):
                 self.assertFalse(f.state["manual"])
                 self.assertEqual(f.state["err"], "fan_control_yield")
                 self.assertGreater(f.state["smc_until"], 1000.0)
+                self.assertEqual(statuses[-1], "degraded",
+                                 "系统持有风扇时不能对外报告「智能调速中」")
 
 
 if __name__ == "__main__":

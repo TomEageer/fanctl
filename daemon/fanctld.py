@@ -23,15 +23,18 @@ Fail-safe 失效保护:
   * every exit path restores system fan control
   * a separate boot-time restore daemon covers SIGKILL / panic / power loss
 """
+import grp
 import json
 import os
 import re
+import select
 import signal
 import stat
 import subprocess
 import sys
 import time
 
+VERSION = "2.8.0"            # 随 status.json 上报；菜单栏应用据此判断服务是否需要更新
 LIBEXEC = "/usr/local/libexec/fanctl"
 RUNDIR = "/usr/local/var/fanctl"
 SMCFAN = LIBEXEC + "/smcfan"
@@ -39,11 +42,11 @@ MACMON = next((p for p in (LIBEXEC + "/macmon", "/opt/homebrew/bin/macmon")
                if os.path.exists(p)), LIBEXEC + "/macmon")
 LOG = "/var/log/fanctl.log"
 STATUS = RUNDIR + "/status.json"
-CMD = RUNDIR + "/cmd/cmd"
+CMDDIR = RUNDIR + "/cmd"
+CMD = CMDDIR + "/cmd"
 HISTORY = RUNDIR + "/history.jsonl"
 MODEL = RUNDIR + "/model.json"
 IOREG = "/usr/sbin/ioreg"
-PMSET = "/usr/bin/pmset"
 
 HIST_KEEP = 2400            # 修剪后保留的样本数（约 2 小时 @3s）
 HIST_TRIM_AT = 4800
@@ -82,12 +85,19 @@ LOW_MARGIN_OFF = 4.0        # 温度回升到「目标−此值」立即退出�
 LOW_POWER_MAX = 30.0        # 功耗高于此值不进低转区，留足散热余量
 RELEASE_HOLD = 24           # 连续 N 拍低温才交还系统（~72s）
 BATT_POLL = 30
-MODE_REASSERT = 20          # 每 N 拍回读一次 SMC 模式，防止被外部复位
-# SMC 保护态防护：过于频繁的访问（例如守护进程崩溃循环、或与第三方风扇工具争抢）
-# 会把 AppleSMC 顶进保护状态——读数全 0、写入报错，停止访问数十秒后自愈。
-# 检测到即退避，指数增长，期间只做低频探活，绝不继续敲打。
-SMC_BACKOFF_BASE = 20.0
-SMC_BACKOFF_MAX = 180.0
+MODE_REASSERT = 20          # 暂停/手动档每 N 拍复核一次硬件状态
+# 拿不到控制权时的退避。模式键读出 3 = macOS 热管理（thermalmonitord）持有风扇，
+# M3/M4 上要先置 Ftst 解锁（smcfan 内部完成）。解锁也失败才会走到这里：指数退避，
+# 但上限压到 60 秒——旧版线性涨到 180 秒，期间风扇停在系统给的最低转速、温度
+# 80°C 也只能干等（2026-12 本机日志实锤）。
+SMC_BACKOFF_BASE = 5.0
+SMC_BACKOFF_MAX = 60.0
+# 温度断流看门狗：我们持有风扇（且已让系统热管理让出）时，如果温度数据断了，
+# 风扇会停在最后一次写入的转速上、没有任何人在看温度。超时即交还系统。
+SENSOR_TIMEOUT = 30.0
+MACMON_READ_TIMEOUT = 15.0
+RECLAIM_BURST = 4           # 一分钟内被系统收回这么多次 → 暂歇
+RECLAIM_COOLDOWN = 30.0
 # 睡眠唤醒：macOS 在唤醒时收回风扇控制权（F0Md 归 0 且短时拒绝用户写入）。
 # 这是正常过渡而非故障——检测到时间跳变即判定唤醒，礼让一段时间再接管。
 WAKE_GAP = 120.0            # 相邻控制拍间隔超过此值即视为刚从睡眠恢复
@@ -115,8 +125,12 @@ state = {
     "fan_mode_key": None,
     "ticks": 0, "hist_n": 0, "watts_good": None, "tm": None, "machine": None,
     "low_range": False, "in_low": False,
+    # override: None=智能 / "pause"=交还系统 / "custom"=手动定速（目标在 custom_rpm）
+    # paused_by: "user"=用户点的 / "quit"=菜单栏应用退出造成的（应用再启动时自动恢复）
+    "custom_rpm": 0.0, "paused_by": None, "mode_hw": None, "reclaims": 0,
 }
 macmon_proc = None
+macmon_buf = b""
 
 
 # ---------------------------------------------------------------- 基础设施
@@ -124,7 +138,7 @@ macmon_proc = None
 def log(msg):
     try:
         if os.path.exists(LOG) and os.path.getsize(LOG) > 1 << 20:
-            os.truncate(LOG, 0)
+            os.replace(LOG, LOG + ".1")      # 留一份上一轮，清空会把排障线索全丢掉
         with open(LOG, "a") as f:
             f.write("%s %s\n" % (time.strftime("%F %T"), msg))
     except OSError:
@@ -216,12 +230,27 @@ def smc_manual_mode():
     return None if v is None else int(v) == 1
 
 
+def read_smc_status():
+    """一次 smcfan 调用取回 (fan0 实际转速, fan0 模式)。读不到的项为 None。"""
+    r = smcfan("status")
+    if not r or r.returncode != 0:
+        return None, None
+    m = re.search(r"fan0\b[^\n]*\bactual=(-?[0-9.]+)[^\n]*\bmode=(-?\d+)", r.stdout)
+    if not m:
+        return None, None
+    act, mode = float(m.group(1)), int(m.group(2))
+    return (act if act >= 0 else None), (mode if mode >= 0 else None)
+
+
 def set_auto(reason=""):
-    smcfan("auto")
-    if state["manual"]:
-        log("released to system control %s" % reason)
+    r = smcfan("auto")
+    ok = bool(r) and r.returncode == 0
+    if state["manual"] or not ok:
+        log("released to system control %s%s" % (reason, "" if ok else " — RESTORE FAILED: %s"
+            % ((r.stderr or "").strip() if r else "smcfan did not run")))
     state.update(manual=False, rpm=0.0, written=0.0, integ=0.0, cool=0,
                  trend=0.0, last_temp=None)
+    return ok
 
 
 def smc_backoff(reason):
@@ -249,29 +278,43 @@ def smc_ok():
     return time.time() >= state.get("smc_until", 0.0)
 
 
+def lost_control():
+    """硬件已不在我们手里：内部状态必须跟着认账。旧版这里不清 manual，于是系统
+    收回风扇后守护进程还以为自己在以 5349 转控温，积分一路累加、状态一直报"智能
+    调速中"，实际风扇是 1350 转、CPU 80°C。"""
+    state.update(manual=False, rpm=0.0, written=0.0, integ=0.0, trend=0.0,
+                 last_temp=None, cool=0)
+
+
 def write_rpm(rpm):
     if not smc_ok():
         return False
     r = smcfan("set", str(int(rpm)))
-    if r and r.returncode == 3:              # 系统接管（模式非 0/1）：不与之争抢
+    if r and r.returncode == 3:              # 系统持有且解锁失败：不与之硬抢
         n = state["smc_fails"] = state.get("smc_fails", 0) + 1
         if state.get("smc_first_fail") is None:
             state["smc_first_fail"] = time.time()
-        state["smc_until"] = time.time() + min(SMC_BACKOFF_BASE * n, SMC_BACKOFF_MAX)
+        state["smc_until"] = time.time() + min(SMC_BACKOFF_BASE * (2 ** (n - 1)),
+                                               SMC_BACKOFF_MAX)
         state["err"] = ("fan_control_locked"
                         if time.time() - state["smc_first_fail"] > LOCK_ESCALATE
                         else "fan_control_yield")
+        lost_control()
         if n <= 2 or n % 20 == 0:
-            log("system holds fan control (%s=%s) — standing by"
-                % (state["fan_mode_key"], read_fan_field(state["fan_mode_key"])))
+            log("system holds fan control (%s=%s) — standing by (fail #%d)"
+                % (state["fan_mode_key"], read_fan_field(state["fan_mode_key"]), n))
         return False
     if r and r.returncode == 0:
+        if "unlock=ftst" in (r.stdout or ""):
+            log("fan control unlocked via Ftst (thermal manager yielded)")
         state["written"] = rpm
         state["manual"] = True
         state["smc_fails"] = 0
         state["smc_first_fail"] = None
         state["err"] = None
         return True
+    lost_control()
+    smcfan("auto")               # 可能写到一半（模式已改、转速没写进去）：尽力还给系统
     smc_backoff("write %d rpm" % rpm)
     return False
 
@@ -298,14 +341,24 @@ def parse_battery_power(out):
     return sys_in, charge
 
 
+def read_battery_text(max_age=2.0):
+    """ioreg AppleSmartBattery 文本，带极短缓存：同一拍里"是否插电"与"功耗"共用一次调用。"""
+    cached = state.get("batt_txt")
+    if cached and time.time() - cached[1] < max_age:
+        return cached[0]
+    out = subprocess.run([IOREG, "-rn", "AppleSmartBattery"],
+                         capture_output=True, text=True, timeout=10).stdout
+    state["batt_txt"] = (out, time.time())
+    return out
+
+
 def read_power_watts():
     """温控口径功耗：整机输入减去充电功率的入库部分。
     SystemPowerIn 是适配器输入，含电池充电功率——那部分能量存进电池并不发热，
     快充时高达 30W+，若按原值喂前馈会把充电当发热拉转速（2026-08-08 实锤：
     插回电源后前馈被 62W 读数顶到满转，其中 ~32W 是充电）。"""
     try:
-        out = subprocess.run([IOREG, "-rn", "AppleSmartBattery"],
-                             capture_output=True, text=True, timeout=10).stdout
+        out = read_battery_text()
         sys_in, charge = parse_battery_power(out)
         state["charge_w"] = charge
         if sys_in and sys_in > 0:
@@ -321,12 +374,13 @@ def read_power_watts():
 
 
 def on_ac_power():
+    """是否接着外部电源。读 AppleSmartBattery 的 ExternalConnected；没有电池的机型
+    （Mac mini / Studio）读不到该键，按插电处理。判定失败同样按插电，宁多转不少转。"""
     try:
-        out = subprocess.run([PMSET, "-g", "batt"], capture_output=True,
-                             text=True, timeout=10).stdout
-        return "AC Power" in out
+        m = re.search(r'"ExternalConnected"\s*=\s*(Yes|No)', read_battery_text(max_age=0.0))
+        return m is None or m.group(1) == "Yes"
     except Exception:
-        return True                      # 判定失败按插电处理，宁多转不少转
+        return True
 
 
 # ---------------------------------------------------------------- 热模型辨识
@@ -665,6 +719,11 @@ def load_model():
         state["profile"] = m["profile"]
     if isinstance(m.get("low_range"), bool):
         state["low_range"] = m["low_range"]
+    # 只恢复"暂停"：用户让它别管风扇，重启服务/重启电脑后也不该自作主张重新接管。
+    # 手动定速不跨重启保留——一个被遗忘的低转速设定不应该在重启后悄悄生效。
+    if m.get("override") == "pause":
+        state["override"] = "pause"
+        state["paused_by"] = m.get("paused_by") if m.get("paused_by") in ("user", "quit") else "user"
     log("model loaded: profile=%s gains=%s" % (state["profile"], state["gains"]))
 
 
@@ -680,6 +739,8 @@ def save_model(force=False):
                       for k, v in state.get("ffmap", {}).items()},
             "profile": state["profile"], "updated": now, "machine": state["machine"],
             "low_range": state["low_range"],
+            "override": "pause" if state["override"] == "pause" else None,
+            "paused_by": state["paused_by"] if state["override"] == "pause" else None,
             "thermal": {"S": state["tm"]["S"], "b": state["tm"]["b"],
                         "syy": state["tm"]["syy"], "n": state["tm"]["n"],
                         "dim": TM_DIM}}))
@@ -696,11 +757,15 @@ def write_status(mode):
     live = mode != "battery"             # 电池模式不采样：温度/功耗置空，UI 显示 —
     try:
         payload = {
+            "ver": VERSION,
             "mode": mode,
+            "pausedBy": state["paused_by"] if state["override"] == "pause" else None,
             "temp": round(state["temp"], 1) if live else None,
             "power": round(state["power"], 1) if live else None,
-            "rpm": int(state["rpm"]) if state["manual"] else None,
-            "act": state["act"] if state["act"] > 0 else None,
+            "rpm": (int(state["custom_rpm"]) if state["override"] == "custom"
+                    else int(state["rpm"]) if state["manual"] else None),
+            "act": (state["act"] if state["act"] > 0 or (live and state.get("act_known"))
+                    else None),
             "profile": state["profile"],
             "fanMin": int(state["fan_min"]), "fanMax": int(state["fan_max"]),
             "lowRange": state["low_range"], "inLow": state["in_low"],
@@ -752,14 +817,15 @@ def append_history(mode):
 
 def read_command():
     """消费命令文件。目录权限限定为 root:admin 0770；动词仍走严格白名单。
-    合法: pause | resume | max | set <rpm> | profile <name> | target <c> | resetmodel"""
+    合法: pause | resume | max | set <rpm> | profile <name> | target <c> | resetmodel
+          | lowrange on|off | appquit | applaunch"""
     try:
         with open(CMD) as f:
             verb = f.read(64).strip()
         os.unlink(CMD)
     except OSError:
         return None
-    if verb in ("pause", "resume", "max", "resetmodel",
+    if verb in ("pause", "resume", "max", "resetmodel", "appquit", "applaunch",
                 "lowrange on", "lowrange off"):
         return verb
     if verb.startswith("profile ") and verb.split()[1] in PROFILES:
@@ -771,15 +837,37 @@ def read_command():
 
 # ---------------------------------------------------------------- 控制
 
+def set_override(kind, paused_by=None):
+    """切换 None/pause/custom，并把"是否暂停"落盘（重启后仍然有效）。"""
+    changed = (state["override"] == "pause") != (kind == "pause") or \
+              (kind == "pause" and state["paused_by"] != paused_by)
+    state["override"] = kind
+    state["paused_by"] = paused_by if kind == "pause" else None
+    if changed:
+        state["model_dirty"] = True
+        save_model(force=True)
+
+
 def handle_command():
     verb = read_command()
     if verb is None:
         return
     if verb == "pause":
-        state["override"] = "pause"
+        set_override("pause", "user")
         set_auto("(paused by user)")
+        log("paused by user — fans stay with the system until resumed")
+    elif verb == "appquit":
+        # 菜单栏应用退出：用户的直觉是"关掉了就别再管我的风扇"。已是用户手动暂停的保持原样。
+        if state["override"] != "pause":
+            set_override("pause", "quit")
+            set_auto("(menu bar app quit)")
+            log("menu bar app quit — fans handed back to the system")
+    elif verb == "applaunch":
+        if state["override"] == "pause" and state["paused_by"] == "quit":
+            set_override(None)
+            log("menu bar app launched — smart control resumed")
     elif verb == "resume":
-        state["override"] = None
+        set_override(None)
         log("override cleared, smart control resumed")
     elif verb.startswith("lowrange "):
         state["low_range"] = verb.endswith(" on")
@@ -796,7 +884,7 @@ def handle_command():
         log("learned model reset")
     elif verb.startswith("profile "):
         state["profile"] = verb.split()[1]
-        state["override"] = None         # 选性格即进入智能调速
+        set_override(None)               # 选性格即进入智能调速
         state.update(integ=0.0, trend=0.0, last_temp=None, temps=[], cool=0)
         state["model_dirty"] = True
         save_model(force=True)
@@ -813,48 +901,91 @@ def handle_command():
         rpm = max(lo, min(state["fan_max"], rpm))
         if state["low_range"] and 0 < rpm < spin_floor():      # 死区吸附
             rpm = 0.0 if rpm < spin_floor() * 0.6 else spin_floor()
-        state["override"] = "custom"
+        set_override("custom")
+        state["custom_rpm"] = rpm
         state["rpm"] = rpm
         # 手动定速期间控制器状态清零，避免切回智能档时残留积分瞬间顶满
         state.update(integ=0.0, trend=0.0, last_temp=None, temps=[], cool=0)
-        write_rpm(rpm)
-        log("override: manual %d rpm" % rpm)
+        ok = write_rpm(rpm)
+        log("override: manual %d rpm%s" % (rpm, "" if ok else " (write pending — system holds control)"))
+
+
+def release_stray(mode_hw):
+    """我们没在控制、硬件却停在手动档（上一次交还失败 / 写到一半出错）：没人在看
+    温度的手动档是最危险的状态，定期再交还一次。每分钟最多一次，不与别的工具高频互抢。"""
+    if mode_hw == 1 and not state["manual"] and state["ticks"] % MODE_REASSERT == 0:
+        set_auto("(idle but hardware is in manual mode — releasing)")
 
 
 def control_tick(temp):
     state["ticks"] += 1
     state["temp"] = temp
     now_ts = time.time()
-    gap = now_ts - state.get("last_tick", now_ts)
+    last = state.get("last_tick")
+    gap = now_ts - last if last else 0.0
     state["last_tick"] = now_ts
-    if gap > WAKE_GAP:                       # 睡眠唤醒：不与系统抢，先礼让
-        log("wake detected (gap %.0fs) — yielding fan control for %.0fs" % (gap, WAKE_GRACE))
-        state.update(smc_until=now_ts + WAKE_GRACE, smc_fails=0, smc_first_fail=None,
-                     err=None, manual=False, rpm=0.0, written=0.0, integ=0.0,
-                     trend=0.0, last_temp=None, cool=0)
-        write_status("waking")
-        return
-    if not smc_ok():                     # 退避期：不写 SMC，但温度监控照常
-        state["act"] = 0
-        state["power"] = read_power_watts() or 0.0
-        write_status("degraded")
-        return
-    watts = read_power_watts()
-    state["power"] = watts or 0.0
-    act = read_fan_field("F0Ac")
-    state["act"] = int(act) if act else 0
 
-
+    # 命令永远第一时间消费。旧版把它放在"退避/唤醒"判断之后，系统持有风扇的那几分钟
+    # 里界面点什么都没反应（最长 3 分钟），表现为"软件变得很慢/失灵"。
     handle_command()
 
+    watts = read_power_watts()
+    state["power"] = watts or 0.0
+    act, mode_hw = read_smc_status()
+    state["act"] = int(act) if act else 0
+    state["act_known"] = act is not None     # 读到了 0 = 风扇真的停着，要如实上报而不是"无数据"
+    state["mode_hw"] = mode_hw
+
     if state["override"] == "pause":
+        # 暂停=风扇必须真的在系统手里。交还失败或被别的工具改回手动档，都要再交还一次。
+        if mode_hw == 1 and (state["manual"] or state["ticks"] % MODE_REASSERT == 0):
+            set_auto("(paused — hardware still in manual mode, releasing again)")
+        state["manual"] = False
+        state["err"] = None
         write_status("paused")
         return
 
+    if gap > WAKE_GAP:                       # 睡眠唤醒：不与系统抢，先礼让
+        log("wake detected (gap %.0fs) — yielding fan control for %.0fs" % (gap, WAKE_GRACE))
+        # "礼让"必须是真的交还：解锁标志若还留着，系统热管理在礼让期里并没有拿回风扇
+        if mode_hw == 1:
+            set_auto("(wake)")
+        lost_control()
+        state.update(smc_until=now_ts + WAKE_GRACE, smc_fails=0, smc_first_fail=None, err=None)
+        write_status("waking")
+        return
+
+    # 每拍对账：我们以为在手动控制、硬件却已不是手动档 = 被系统收回。立刻认账并重新
+    # 接管（旧版每 60 秒才查一次，且查到后还要再等退避）。
+    if state["manual"] and mode_hw is not None and mode_hw != 1:
+        state["reclaims"] += 1
+        if state["reclaims"] <= 3 or state["reclaims"] % 20 == 0:
+            log("system reclaimed fan control (%s=%d, #%d) — re-engaging"
+                % (state["fan_mode_key"], mode_hw, state["reclaims"]))
+        lost_control()
+        # 防敲打：一分钟内被收回 4 次以上，说明解锁也留不住控制权（未适配的固件/别的
+        # 风扇工具在抢）。歇 30 秒再试，别每 3 秒写一轮模式键。
+        recent = [t for t in state.get("reclaim_ts", []) if now_ts - t < 60.0] + [now_ts]
+        state["reclaim_ts"] = recent
+        if len(recent) >= RECLAIM_BURST:
+            state["smc_until"] = now_ts + RECLAIM_COOLDOWN
+            state["err"] = "fan_control_yield"
+            state["reclaim_ts"] = []
+            log("fan control keeps being reclaimed (%d times/min) — cooling off %.0fs"
+                % (len(recent), RECLAIM_COOLDOWN))
+
+    if not smc_ok():                     # 退避期：不写 SMC，但温度监控照常
+        release_stray(mode_hw)
+        write_status("degraded")
+        return
+
     if state["override"] == "custom":
-        if abs(state["written"] - state["rpm"]) >= 1 or state["ticks"] % MODE_REASSERT == 0:
-            write_rpm(state["rpm"])      # 周期性重申，抵抗睡眠唤醒/外部复位
-        write_status("custom")
+        if (not state["manual"] or abs(state["written"] - state["custom_rpm"]) >= 1
+                or state["ticks"] % MODE_REASSERT == 0):
+            write_rpm(state["custom_rpm"])   # 重申：抵抗睡眠唤醒/系统收回
+        if state["manual"]:
+            state["rpm"] = state["custom_rpm"]
+        write_status("custom" if state["manual"] else "degraded")
         return
 
     fan_min, fan_max = state["fan_min"], state["fan_max"]
@@ -864,19 +995,16 @@ def control_tick(temp):
         # 开启低转区时必须始终接管：系统调度的下限就是标称最低转速（本机 2317），
         # 交还系统等于放弃低转/停转能力——而低转区的价值恰恰全在低温时段。
         if temp >= p["target"] - 2.0 or state["low_range"]:
-            cur = read_fan_field("F0Ac") or fan_min
-            state["rpm"] = max(cur, 0.0 if state["low_range"] else fan_min)
+            cur = act or fan_min
+            start = max(cur, 0.0 if state["low_range"] else fan_min)
             state.update(integ=0.0, cool=0, trend=0.0, last_temp=temp)
-            write_rpm(state["rpm"])
-            log("temp=%.1f engage from %d rpm" % (temp, state["rpm"]))
-        write_status("manual" if state["manual"] else "auto")
-        return
-
-    # 智能调速期间周期性校验 SMC 仍在手动档（睡眠唤醒后可能被复位）
-    if state["ticks"] % MODE_REASSERT == 0 and smc_manual_mode() is False:
-        log("SMC reverted to auto (system) — re-engaging on next cycle")
-        state.update(manual=False, rpm=0.0, written=0.0, integ=0.0, trend=0.0, last_temp=None)
-        write_status("auto")
+            if write_rpm(start):             # 只有真的写成功才算接管、才记日志
+                state["rpm"] = start
+                log("temp=%.1f engage from %d rpm" % (temp, start))
+        else:
+            release_stray(mode_hw)
+        write_status("manual" if state["manual"] else
+                     "degraded" if state["err"] else "auto")
         return
 
     err = temp - p["target"]
@@ -1007,26 +1135,81 @@ def control_tick(temp):
         state["cool"] = 0
 
     if abs(state["rpm"] - state["written"]) >= WRITE_BAND:
-        write_rpm(state["rpm"])
-        log("temp=%.1f w=%.0f ff=%d(d%.2f) integ=%+d rpm=%d" %
-            (temp, state["w_ff"], ff, demand, state["integ"], state["rpm"]))
-    write_status("manual")
+        target_rpm = state["rpm"]
+        if write_rpm(target_rpm):
+            log("temp=%.1f w=%.0f ff=%d(d%.2f) integ=%+d rpm=%d" %
+                (temp, state["w_ff"], ff, demand, state["integ"], target_rpm))
+    write_status("manual" if state["manual"] else "degraded")
 
 
 # ---------------------------------------------------------------- 生命周期
 
 def start_macmon():
-    global macmon_proc
+    global macmon_proc, macmon_buf
+    macmon_buf = b""
     macmon_proc = subprocess.Popen([MACMON, "pipe", "-i", "3000"],
                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                   text=True)
+                                   bufsize=0)
 
 
 def stop_macmon():
-    global macmon_proc
+    global macmon_proc, macmon_buf
     if macmon_proc:
         macmon_proc.kill()
+        try:
+            macmon_proc.wait(timeout=2)          # 回收，免得留僵尸进程
+        except Exception:
+            pass
         macmon_proc = None
+    macmon_buf = b""
+
+
+def read_macmon_line(timeout=MACMON_READ_TIMEOUT):
+    """读一行采样。返回 str（一行）/ ""（进程已结束）/ None（超时，采样器卡住了）。
+    旧版用阻塞的 readline()：macmon 一旦卡住不出数据，主循环永久挂起，风扇定格在
+    最后写入的转速，没有任何兜底。"""
+    global macmon_buf
+    fd = macmon_proc.stdout.fileno()
+    deadline = time.time() + timeout
+    while b"\n" not in macmon_buf:
+        left = deadline - time.time()
+        if left <= 0:
+            return None
+        ready, _, _ = select.select([fd], [], [], left)
+        if not ready:
+            return None
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            return ""
+        macmon_buf += chunk
+    line, macmon_buf = macmon_buf.split(b"\n", 1)
+    return line.decode("utf-8", "replace") + "\n"
+
+
+def sensor_watchdog():
+    """温度数据断流时把风扇还给系统。返回 True 表示已触发。"""
+    last = state.get("last_tick")
+    if not state["manual"] or not last or time.time() - last < SENSOR_TIMEOUT:
+        return False
+    set_auto("(no temperature data for %.0fs)" % (time.time() - last))
+    state["err"] = "sensor_lost"
+    state["act"] = 0
+    write_status("degraded")
+    return True
+
+
+def battery_idle():
+    """电池供电：不采样、不控扇，风扇交给系统（省电，也避免与系统的节能策略打架）。"""
+    stop_macmon()
+    if state["manual"]:
+        set_auto("(on battery)")
+    # 旧版在这里无条件 override=None：用户点了"交还系统"，拔一次电源再插回，
+    # 它就自己重新接管了。暂停/手动定速都保留，插电后照旧生效。
+    handle_command()             # 电池期间也消费命令，避免插电瞬间批量生效
+    state["err"] = None          # 电池期间本来就不控，别挂着"系统暂时接管"的旧报错
+    state["last_tick"] = None    # 否则插回电源的第一拍会被误判成"睡眠唤醒"
+    state["act"] = 0
+    write_status("battery")
 
 
 def bail(signum, frame):
@@ -1037,8 +1220,35 @@ def bail(signum, frame):
     sys.exit(0)
 
 
+def ensure_cmd_channel():
+    """命令通道目录必须是 root:admin 0770，否则菜单栏应用/命令行的指令一条也送不进来。
+    实例（2026-12 本机）：目录属组是 wheel——迁移/旧版本留下的，而 BSD 的
+    `install -d` 对已存在的目录不改属主属组——结果界面上"交还系统""切换性格"全部
+    静默失效，用户以为"关掉了它还在控制"。启动时强制纠正，不依赖安装脚本。"""
+    try:
+        try:
+            st = os.lstat(CMDDIR)
+        except FileNotFoundError:
+            os.mkdir(CMDDIR, 0o770)
+            st = os.lstat(CMDDIR)
+        if not stat.S_ISDIR(st.st_mode):         # 符号链接/普通文件：有人做了手脚，不碰
+            log("WARN command channel %s is not a directory — commands disabled" % CMDDIR)
+            return False
+        gid = grp.getgrnam("admin").gr_gid
+        if st.st_uid != 0 or st.st_gid != gid or stat.S_IMODE(st.st_mode) != 0o770:
+            os.chown(CMDDIR, 0, gid, follow_symlinks=False)
+            os.chmod(CMDDIR, 0o770)
+            log("command channel permissions repaired (was uid=%d gid=%d mode=%o)"
+                % (st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode)))
+        return True
+    except (OSError, KeyError) as e:
+        log("WARN cannot prepare command channel: %r" % e)
+        return False
+
+
 def preflight():
     """启动自检：可执行体归属校验 + 风扇探测 + 硬件状态对账。"""
+    ensure_cmd_channel()
     for path in (SMCFAN, MACMON):
         problem = verify_executable(path)
         if problem:
@@ -1078,26 +1288,27 @@ def main():
     try:
         while True:
             if not on_ac_power():
-                stop_macmon()
-                if state["manual"]:
-                    set_auto("(on battery)")
-                state["override"] = None
-                handle_command()         # 电池期间也消费命令，避免插电瞬间批量生效
-                write_status("battery")
+                battery_idle()
                 time.sleep(BATT_POLL)
                 continue
             if macmon_proc is None or macmon_proc.poll() is not None:
                 start_macmon()
-            line = macmon_proc.stdout.readline()
-            if not line:
+            line = read_macmon_line()
+            if not line:                         # 进程结束("")或卡住(None)：重启采样器
+                if line is None:
+                    log("temperature sampler stalled — restarting it")
                 stop_macmon()
+                sensor_watchdog()
                 time.sleep(3)
                 continue
             try:
                 temp = json.loads(line)["temp"]["cpu_temp_avg"]
-            except (ValueError, KeyError):
+            except (ValueError, KeyError, TypeError):
+                sensor_watchdog()
                 continue
-            if temp and temp > 1:
+            if not (temp and temp > 1):
+                sensor_watchdog()                # 采样器在跑但读数无效：同样算断流
+            else:
                 try:
                     control_tick(temp)
                     state["tick_errors"] = 0

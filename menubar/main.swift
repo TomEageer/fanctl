@@ -3,10 +3,19 @@
 // files only and never touches SMC directly.
 import AppKit
 
-let runDir      = "/usr/local/var/fanctl"
+// 开发/自测开关（均为可选环境变量）：
+//   FANCTL_RUNDIR=<dir>    覆盖运行目录（默认 /usr/local/var/fanctl）
+//   FANCTL_SNAPSHOT=<dir>  快照模式：把面板/菜单渲染成 PNG（浅色+深色）后退出，不碰状态栏、不发命令
+//   FANCTL_LANG=<code>     覆盖界面语言（不写入用户 defaults）
+let env = ProcessInfo.processInfo.environment
+func envValue(_ k: String) -> String? { env[k].flatMap { $0.isEmpty ? nil : $0 } }
+let runDir      = envValue("FANCTL_RUNDIR") ?? "/usr/local/var/fanctl"
 let statusPath  = runDir + "/status.json"
 let historyPath = runDir + "/history.jsonl"
-let cmdPath     = runDir + "/cmd/cmd"
+let cmdDir      = runDir + "/cmd"
+let cmdPath     = cmdDir + "/cmd"
+let snapshotDir = envValue("FANCTL_SNAPSHOT")
+let keepRunningKey = "keepRunningAfterQuit"
 let uninstallTool = "/usr/local/libexec/fanctl/uninstall.sh"
 let daemonPlist = "/Library/LaunchDaemons/io.fanctl.daemon.plist"
 let feedbackEmail = "tomeageer@gmail.com"
@@ -21,6 +30,7 @@ struct ThermalModel { var k0: Double; var k1: Double; var tamb: Double; var n: I
 var thermal: ThermalModel? = nil
 var lowRangeOn = false          // 由守护进程状态回填
 var spinFloor = 1000.0
+var targetTemp: Double? = nil   // 当前性格的目标温度（status.target）
 func dissipation(rpm: Double, temp: Double) -> Double? {
     guard let m = thermal else { return nil }
     return max(0, (m.k0 + m.k1 * rpm / 1000) * (temp - m.tamb))
@@ -56,6 +66,7 @@ func tFmt(_ c: Double, _ decimals: Int = 1) -> String {
 
 let langOverrideKey = "uiLangOverride"
 let uiLang: String = {
+    if let forced = envValue("FANCTL_LANG") { return forced }
     if let pick = UserDefaults.standard.string(forKey: langOverrideKey) { return pick }
     let p = Locale.preferredLanguages.first ?? "en"
     for c in ["zh", "ja", "ko", "es", "fr", "de", "ru"] where p.hasPrefix(c) { return c }
@@ -89,7 +100,7 @@ let L10N: [String: [String: String]] = [
     "runMode":      ["en": "Mode", "zh": "运行模式", "ja": "モード", "ko": "모드",
                      "es": "Modo", "fr": "Mode", "de": "Modus", "ru": "Режим"],
     "chartTitle":   ["en": "Temp / RPM History", "zh": "温度 / 转速历史", "ja": "温度 / 回転数の履歴", "ko": "온도 / 회전수 기록",
-                     "es": "Historial temp/RPM", "fr": "Historique temp/RPM", "de": "Temp-/Drehzahlverlauf", "ru": "История темп./оборотов"],
+                     "es": "Historial temp/RPM", "fr": "Historique temp/RPM", "de": "Temp./Drehzahl", "ru": "Темп. и обороты"],
     "rpm":          ["en": "RPM", "zh": "转速", "ja": "回転数", "ko": "회전수",
                      "es": "RPM", "fr": "RPM", "de": "Drehzahl", "ru": "Обороты"],
     "win10":        ["en": "10 min", "zh": "10 分", "ja": "10分", "ko": "10분", "es": "10 min", "fr": "10 min", "de": "10 Min", "ru": "10 мин"],
@@ -287,15 +298,154 @@ let L10N: [String: [String: String]] = [
                      "fr": "Annulé ou échoué. Réessayez via « Installer / mettre à jour le service… » dans le menu.",
                      "de": "Abgebrochen oder fehlgeschlagen. Über \"Dienst installieren / aktualisieren…\" im Menü erneut versuchen.",
                      "ru": "Отменено или произошла ошибка. Повторите через «Установить / обновить службу…» в меню."],
+    // ---- v2.8 界面重做新增 ----
+    "segSmart":     ["en": "Smart", "zh": "智能", "ja": "スマート", "ko": "스마트",
+                     "es": "Inteligente", "fr": "Intelligent", "de": "Intelligent", "ru": "Умный"],
+    "segManual":    ["en": "Manual", "zh": "手动", "ja": "手動", "ko": "수동",
+                     "es": "Manual", "fr": "Manuel", "de": "Manuell", "ru": "Ручной"],
+    "segSystem":    ["en": "System", "zh": "系统", "ja": "システム", "ko": "시스템",
+                     "es": "Sistema", "fr": "Système", "de": "System", "ru": "Система"],
+    "modeDegraded": ["en": "System holding fans", "zh": "系统暂时接管", "ja": "システムが一時制御中", "ko": "시스템 일시 제어 중",
+                     "es": "Sistema al mando", "fr": "Système aux commandes", "de": "System übernimmt", "ru": "Система управляет"],
+    "modeError":    ["en": "Service error", "zh": "服务异常", "ja": "サービスエラー", "ko": "서비스 오류",
+                     "es": "Error del servicio", "fr": "Erreur du service", "de": "Dienstfehler", "ru": "Ошибка службы"],
+    "pillStale":    ["en": "No recent data", "zh": "数据过期", "ja": "データ期限切れ", "ko": "오래된 데이터",
+                     "es": "Datos obsoletos", "fr": "Données périmées", "de": "Daten veraltet", "ru": "Данные устарели"],
+    "bannerCmdFail": ["en": "Can't send commands to the background service. Please reinstall / update it.",
+                     "zh": "无法向后台服务发送指令，请重新安装/更新后台服务",
+                     "ja": "バックグラウンドサービスにコマンドを送れません。再インストール／更新してください。",
+                     "ko": "백그라운드 서비스에 명령을 보낼 수 없습니다. 다시 설치/업데이트하세요.",
+                     "es": "No se pueden enviar órdenes al servicio. Reinstálelo o actualícelo.",
+                     "fr": "Impossible d'envoyer des commandes au service. Réinstallez-le ou mettez-le à jour.",
+                     "de": "Befehle erreichen den Dienst nicht. Bitte neu installieren / aktualisieren.",
+                     "ru": "Не удаётся отправить команды службе. Переустановите или обновите её."],
+    "bannerVerOld": ["en": "Background service is out of date (%@ → %@). Click to update.",
+                     "zh": "后台服务版本较旧（%@ → %@），点此更新",
+                     "ja": "サービスが古いバージョンです（%@ → %@）。クリックで更新",
+                     "ko": "백그라운드 서비스가 오래되었습니다(%@ → %@). 클릭하여 업데이트",
+                     "es": "El servicio está desactualizado (%@ → %@). Haga clic para actualizar.",
+                     "fr": "Le service est obsolète (%@ → %@). Cliquez pour mettre à jour.",
+                     "de": "Dienst ist veraltet (%@ → %@). Zum Aktualisieren klicken.",
+                     "ru": "Служба устарела (%@ → %@). Нажмите, чтобы обновить."],
+    "bannerVerNewer": ["en": "Background service (%@) is newer than this app (%@). Please update the app.",
+                     "zh": "后台服务（%@）比应用（%@）新，请更新应用",
+                     "ja": "サービス（%@）がアプリ（%@）より新しいです。アプリを更新してください",
+                     "ko": "서비스(%@)가 앱(%@)보다 최신입니다. 앱을 업데이트하세요",
+                     "es": "El servicio (%@) es más nuevo que la app (%@). Actualice la app.",
+                     "fr": "Le service (%@) est plus récent que l'app (%@). Mettez l'app à jour.",
+                     "de": "Dienst (%@) ist neuer als die App (%@). Bitte App aktualisieren.",
+                     "ru": "Служба (%@) новее приложения (%@). Обновите приложение."],
+    "verLegacy":    ["en": "old version", "zh": "旧版", "ja": "旧版", "ko": "구버전",
+                     "es": "versión antigua", "fr": "ancienne version", "de": "alte Version", "ru": "старая версия"],
+    "bannerStale":  ["en": "Background service stopped responding (data is stale).",
+                     "zh": "后台服务已停止响应（数据已过期）",
+                     "ja": "サービスが応答していません（データ期限切れ）",
+                     "ko": "백그라운드 서비스가 응답하지 않습니다(오래된 데이터).",
+                     "es": "El servicio dejó de responder (datos obsoletos).",
+                     "fr": "Le service ne répond plus (données périmées).",
+                     "de": "Dienst reagiert nicht mehr (Daten veraltet).",
+                     "ru": "Служба не отвечает (данные устарели)."],
+    "fix":          ["en": "Fix", "zh": "修复", "ja": "修復", "ko": "복구",
+                     "es": "Reparar", "fr": "Réparer", "de": "Beheben", "ru": "Исправить"],
+    "keepRunning":  ["en": "Keep controlling fans after quit", "zh": "退出后继续在后台控温", "ja": "終了後もバックグラウンドで制御",
+                     "ko": "종료 후에도 백그라운드에서 제어", "es": "Seguir controlando al salir", "fr": "Continuer après avoir quitté",
+                     "de": "Nach dem Beenden weiterregeln", "ru": "Управлять после выхода"],
+    "keepRunningHint": ["en": "When off, quitting Fanctl hands the fans back to macOS; smart control resumes at next launch.",
+                     "zh": "关闭时，退出 Fanctl 会把风扇交还系统，下次打开自动恢复智能调速。",
+                     "ja": "オフの場合、Fanctl を終了するとファンをシステムに戻し、次回起動時にスマート制御を再開します。",
+                     "ko": "끄면 Fanctl 종료 시 팬을 시스템에 돌려주고, 다음 실행 시 스마트 제어를 재개합니다.",
+                     "es": "Si está desactivado, al salir el ventilador vuelve al sistema; el control inteligente se reanuda al abrir Fanctl.",
+                     "fr": "Désactivé : quitter Fanctl rend les ventilateurs au système ; la régulation reprend au prochain lancement.",
+                     "de": "Aus: Beim Beenden übernimmt macOS die Lüfter; die Regelung startet beim nächsten Öffnen wieder.",
+                     "ru": "Если выключено, при выходе вентиляторы возвращаются системе; умное управление возобновится при запуске."],
+    "quitHandBack": ["en": "Quit Fanctl (Return Fans to System)", "zh": "退出 Fanctl（风扇交还系统）", "ja": "Fanctl を終了（ファンをシステムに戻す）",
+                     "ko": "Fanctl 종료(팬을 시스템에 반환)", "es": "Salir de Fanctl (ventilador al sistema)",
+                     "fr": "Quitter Fanctl (ventilateurs au système)", "de": "Fanctl beenden (Lüfter ans System)",
+                     "ru": "Выйти (вентиляторы — системе)"],
+    "quitKeep":     ["en": "Quit Fanctl (Keep Controlling Fans)", "zh": "退出 Fanctl（后台继续控温）", "ja": "Fanctl を終了（バックグラウンドで継続）",
+                     "ko": "Fanctl 종료(백그라운드에서 계속 제어)", "es": "Salir de Fanctl (seguir en segundo plano)",
+                     "fr": "Quitter Fanctl (continuer en arrière-plan)", "de": "Fanctl beenden (im Hintergrund weiter)",
+                     "ru": "Выйти из Fanctl (управление в фоне)"],
+    "more":         ["en": "More", "zh": "更多", "ja": "その他", "ko": "더 보기", "es": "Más", "fr": "Plus", "de": "Mehr", "ru": "Ещё"],
+    "website":      ["en": "Website", "zh": "官网", "ja": "Webサイト", "ko": "웹사이트", "es": "Sitio web", "fr": "Site web", "de": "Website", "ru": "Сайт"],
+    "feedbackShort": ["en": "Feedback", "zh": "反馈", "ja": "フィードバック", "ko": "피드백", "es": "Opinión", "fr": "Avis", "de": "Feedback", "ru": "Отзыв"],
+    "checkUpdateShort": ["en": "Updates", "zh": "检查更新", "ja": "アップデート", "ko": "업데이트 확인", "es": "Actualizar", "fr": "Mises à jour", "de": "Updates", "ru": "Обновления"],
+    "svcLabel":     ["en": "Service", "zh": "后台服务", "ja": "サービス", "ko": "서비스", "es": "Servicio", "fr": "Service", "de": "Dienst", "ru": "Служба"],
+    "targetTemp":   ["en": "Target", "zh": "目标温度", "ja": "目標温度", "ko": "목표 온도", "es": "Objetivo", "fr": "Cible", "de": "Zieltemp.", "ru": "Цель"],
+    "statFan":      ["en": "Fan", "zh": "风扇", "ja": "ファン", "ko": "팬", "es": "Ventilador", "fr": "Ventilateur", "de": "Lüfter", "ru": "Вентилятор"],
+    "statFanSpeed": ["en": "Fan Speed", "zh": "风扇转速", "ja": "ファン回転数", "ko": "팬 속도",
+                     "es": "Ventilador", "fr": "Ventilateur", "de": "Lüfter", "ru": "Вентилятор"],
+    "statPower":    ["en": "Power", "zh": "功耗", "ja": "電力", "ko": "전력", "es": "Consumo", "fr": "Conso.", "de": "Leistung", "ru": "Мощность"],
+    "fanControl":   ["en": "Fan Control", "zh": "风扇控制", "ja": "ファン制御", "ko": "팬 제어", "es": "Control del ventilador",
+                     "fr": "Contrôle du ventilateur", "de": "Lüftersteuerung", "ru": "Управление вентилятором"],
 ]
 
 struct Sample { let ts, temp: Double; let rpm: Double?; let w: Double; let mode: String; let pf: String }
 
+// MARK: - 状态模型（status.json）
+
+struct FanStatus {
+    var mode: String
+    var temp: Double?, power: Double?, rpm: Double?, act: Double?
+    var target: Double?, chargeW: Double?
+    var profile: String
+    var err: String?
+    var ver: String?
+    var pausedBy: String?
+    var ts: Double
+    /// 超过 90 秒没有新状态：服务大概率已停（电池模式 30 秒一写，不会误判）
+    var stale: Bool { Date().timeIntervalSince1970 - ts > 90 }
+    var isSmart: Bool { mode == "manual" || mode == "auto" }
+    /// 可接受转速/模式操控：电池、错误、数据过期时禁用
+    var controllable: Bool { !stale && mode != "battery" && mode != "error" }
+}
+
+private func num(_ v: Any?) -> Double? { (v as? NSNumber)?.doubleValue }   // NSNull → nil
+
+/// 读 status.json，并把机型相关参数回填到全局（菜单/面板/快照共用）
+func readStatus() -> FanStatus? {
+    guard let data = FileManager.default.contents(atPath: statusPath),
+          let j = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
+    if let g = num(j["ffGain"]), g > 1 { ffGain = g }
+    if let lr = j["lowRange"] as? NSNumber { lowRangeOn = lr.boolValue }
+    if let sf = num(j["spinFloor"]), sf > 0 { spinFloor = sf }
+    if let tm = j["thermal"] as? [String: Any],
+       let k0 = num(tm["k0"]), let k1 = num(tm["k1"]), let ta = num(tm["tamb"]) {
+        thermal = ThermalModel(k0: k0, k1: k1, tamb: ta, n: (tm["n"] as? NSNumber)?.intValue ?? 0)
+    } else if j["thermal"] is NSNull { thermal = nil }
+    if let mn = num(j["fanMin"]), let mx = num(j["fanMax"]), mx > mn {
+        fanMin = mn; fanMax = mx; rpmAxisMax = (mx / 1000).rounded(.up) * 1000
+    }
+    targetTemp = num(j["target"])
+    return FanStatus(mode: j["mode"] as? String ?? "?",
+                     temp: num(j["temp"]), power: num(j["power"]), rpm: num(j["rpm"]), act: num(j["act"]),
+                     target: num(j["target"]), chargeW: num(j["chargeW"]),
+                     profile: j["profile"] as? String ?? "balanced",
+                     err: j["err"] as? String,
+                     ver: (j["ver"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+                     pausedBy: j["pausedBy"] as? String,
+                     ts: num(j["ts"]) ?? 0)
+}
+
+/// 模式分段：0 智能 / 1 手动 / 2 系统 / -1 无（未知、过期、系统暂管等）
+func modeSegIndex(_ st: FanStatus?) -> Int {
+    guard let st, !st.stale else { return -1 }
+    switch st.mode {
+    case "manual", "auto":    return 0
+    case "custom":            return 1
+    case "paused", "battery": return 2     // paused 含 pausedBy=quit：按系统调度显示
+    default:                  return -1
+    }
+}
+
 func modeColor(_ mode: String) -> NSColor {
     switch mode {
     case "manual":  return .systemBlue
+    case "auto":    return .systemTeal
     case "custom":  return .systemOrange
     case "battery": return .systemGreen
+    case "waking", "degraded": return .systemYellow
+    case "error":   return .systemRed
     default:        return .systemGray
     }
 }
@@ -315,10 +465,25 @@ func modeName(_ mode: String, rpm: Double, profile: String = "balanced") -> Stri
     case "custom":  return "\(T("manual")) · \(Int(rpm)) RPM"
     case "paused":  return T("systemSched")
     case "waking":   return T("waking")
-    case "degraded": return T("errYield")
+    case "degraded": return T("modeDegraded")
     case "battery": return T("batteryMode")
+    case "error":   return T("modeError")
     default:        return mode
     }
+}
+
+/// 状态胶囊：颜色 + 文案 + 放不下时的短文案（长语言下"智能调速 · 均衡"会被截断）
+func statusPill(_ st: FanStatus?) -> (NSColor, String, String) {
+    guard let st else { return (.systemRed, T("svcDown"), T("svcDown")) }
+    if st.stale { return (.systemGray, T("pillStale"), T("pillStale")) }
+    let full = modeName(st.mode, rpm: st.rpm ?? 0, profile: st.profile)
+    let short: String
+    switch st.mode {
+    case "manual": short = T("segSmart") + " · " + profileName(st.profile)
+    case "custom": short = "\(T("segManual")) · \(Int(st.rpm ?? 0)) RPM"
+    default:       short = full
+    }
+    return (modeColor(st.mode), full, short)
 }
 
 extension NSMenuItem {
@@ -328,6 +493,7 @@ extension NSMenuItem {
 
 extension NSTextField {
     func setStringIfChanged(_ s: String) { if stringValue != s { stringValue = s } }
+    func setAttrIfChanged(_ s: NSAttributedString) { if attributedStringValue != s { attributedStringValue = s } }
 }
 
 func errText(_ code: String) -> String {
@@ -339,33 +505,396 @@ func errText(_ code: String) -> String {
     }
 }
 
-// MARK: - 温度/转速历史曲线
+// MARK: - 界面小工具
 
-final class ChartView: NSView {
-    var samples: [Sample] = []
-    var windowSec: Double = Double(UserDefaults.standard.integer(forKey: "chartWindow") == 0
-                                   ? 1800 : UserDefaults.standard.integer(forKey: "chartWindow"))
-    let windowOptions: [(String, Double)] = [(T("win10"), 600), (T("win30"), 1800), (T("win1h"), 3600), (T("win2h"), 7200)]
-    var segmented: NSSegmentedControl!
+func sfSymbol(_ name: String, size: CGFloat = 13, weight: NSFont.Weight = .regular,
+              color: NSColor? = nil) -> NSImage? {
+    guard let img = NSImage(systemSymbolName: name, accessibilityDescription: nil) else { return nil }
+    var cfg = NSImage.SymbolConfiguration(pointSize: size, weight: weight)
+    if let color { cfg = cfg.applying(NSImage.SymbolConfiguration(paletteColors: [color])) }
+    return img.withSymbolConfiguration(cfg)
+}
 
-    private let padL: CGFloat = 42, padR: CGFloat = 36, padT: CGFloat = 26, padB: CGFloat = 56
+func makeLabel(_ s: String, size: CGFloat, weight: NSFont.Weight = .regular,
+               color: NSColor = .labelColor, mono: Bool = false) -> NSTextField {
+    let l = NSTextField(labelWithString: s)
+    l.font = mono ? .monospacedDigitSystemFont(ofSize: size, weight: weight) : .systemFont(ofSize: size, weight: weight)
+    l.textColor = color
+    l.lineBreakMode = .byTruncatingTail
+    l.translatesAutoresizingMaskIntoConstraints = false
+    return l
+}
 
-    override init(frame: NSRect) {
-        super.init(frame: frame)
-        segmented = NSSegmentedControl(labels: windowOptions.map { $0.0 },
-                                       trackingMode: .selectOne, target: self,
-                                       action: #selector(windowChanged(_:)))
-        segmented.controlSize = .mini
-        segmented.font = .systemFont(ofSize: 9)
-        segmented.frame = NSRect(x: frame.width - 170, y: frame.height - 22, width: 164, height: 18)
-        segmented.selectedSegment = windowOptions.firstIndex { $0.1 == windowSec } ?? 1
-        addSubview(segmented)
+/// 多行说明文字：必须给 preferredMaxLayoutWidth，Auto Layout 才能算出正确高度（不截断）
+func makeWrapLabel(_ s: String, size: CGFloat, color: NSColor = .secondaryLabelColor,
+                   width: CGFloat, weight: NSFont.Weight = .regular) -> NSTextField {
+    let l = NSTextField(wrappingLabelWithString: s)
+    l.font = .systemFont(ofSize: size, weight: weight)
+    l.textColor = color
+    l.isSelectable = false
+    l.preferredMaxLayoutWidth = width
+    l.translatesAutoresizingMaskIntoConstraints = false
+    l.setContentCompressionResistancePriority(.required, for: .vertical)
+    return l
+}
+
+func hStack(_ views: [NSView], spacing: CGFloat = 8,
+            align: NSLayoutConstraint.Attribute = .centerY) -> NSStackView {
+    let s = NSStackView(views: views)
+    s.orientation = .horizontal
+    s.alignment = align
+    s.spacing = spacing
+    s.distribution = .fill
+    s.translatesAutoresizingMaskIntoConstraints = false
+    return s
+}
+
+func vStack(_ views: [NSView], spacing: CGFloat = 6,
+            align: NSLayoutConstraint.Attribute = .leading) -> NSStackView {
+    let s = NSStackView(views: views)
+    s.orientation = .vertical
+    s.alignment = align
+    s.spacing = spacing
+    s.distribution = .fill
+    s.translatesAutoresizingMaskIntoConstraints = false
+    return s
+}
+
+/// 弹性占位：放在 hStack 里把两侧内容推开
+func flexSpacer() -> NSView {
+    let v = NSView()
+    v.translatesAutoresizingMaskIntoConstraints = false
+    v.setContentHuggingPriority(.init(1), for: .horizontal)
+    v.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+    return v
+}
+
+/// 让 stack 的子视图撑满父 stack 宽度（NSStackView 竖排默认只按内容宽度排）
+func pinWidth(_ v: NSView, to s: NSView, inset: CGFloat = 0) {
+    v.widthAnchor.constraint(equalTo: s.widthAnchor, constant: -inset).isActive = true
+}
+
+func isDark(_ v: NSView) -> Bool {
+    v.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+}
+
+/// 0.5pt 细分隔线（draw 绘制：深浅色切换自动重绘，快照也能渲染）
+final class HairlineView: NSView {
+    override var intrinsicContentSize: NSSize { NSSize(width: NSView.noIntrinsicMetric, height: 1) }
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.separatorColor.setFill()
+        NSRect(x: 0, y: bounds.midY - 0.25, width: bounds.width, height: 0.5).fill()
+    }
+}
+
+/// 卡片容器：圆角 12、半透明底、0.5pt 描边。
+/// 选用 draw() 而不是 layer.backgroundColor：动态系统色在 draw 时按当前外观解析，
+/// 深浅色切换由 AppKit 自动重绘；cacheDisplay 快照也能完整渲染（layer 属性渲染不出来）。
+final class CardView: NSView {
+    let stack: NSStackView
+    static let pad: CGFloat = 14
+
+    init(_ views: [NSView], spacing: CGFloat = 12) {
+        stack = vStack(views, spacing: spacing)
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+        let p = CardView.pad
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: p),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -p),
+            stack.topAnchor.constraint(equalTo: topAnchor, constant: p),
+            stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -p),
+        ])
+        for v in views { pinWidth(v, to: stack) }
     }
     required init?(coder: NSCoder) { fatalError() }
 
-    @objc func windowChanged(_ s: NSSegmentedControl) {
-        windowSec = windowOptions[s.selectedSegment].1
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let r = bounds.insetBy(dx: 0.25, dy: 0.25)
+        let path = NSBezierPath(roundedRect: r, xRadius: 12, yRadius: 12)
+        // 注意 withAlphaComponent 是"替换"透明度而非相乘：深色用 labelColor(白) 6% 叠加
+        (isDark(self) ? NSColor.labelColor.withAlphaComponent(0.06)
+                      : NSColor.controlBackgroundColor.withAlphaComponent(0.78)).setFill()
+        path.fill()
+        path.lineWidth = 0.5
+        NSColor.separatorColor.setStroke()
+        path.stroke()
+    }
+}
+
+/// 状态胶囊：小圆点 + 模式文案
+final class StatusPill: NSView {
+    private(set) var color: NSColor = .systemGray
+    private(set) var text = ""
+    var fontSize: CGFloat = 11
+    var maxWidth: CGFloat = 220
+    private var font: NSFont { .systemFont(ofSize: fontSize, weight: .medium) }
+
+    init() {
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        setContentHuggingPriority(.required, for: .horizontal)
+        setContentCompressionResistancePriority(.init(700), for: .horizontal)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    func set(_ c: NSColor, _ full: String, short: String? = nil) {
+        var t = full
+        if let short, textWidth(full) + 31 > maxWidth { t = short }
+        guard c != color || t != text else { return }
+        color = c
+        if t != text { text = t; toolTip = full; invalidateIntrinsicContentSize() }
+        needsDisplay = true
+    }
+
+    private func textWidth(_ s: String) -> CGFloat {
+        ceil((s as NSString).size(withAttributes: [.font: font]).width)
+    }
+
+    override var intrinsicContentSize: NSSize {
+        let w = textWidth(text)
+        return NSSize(width: min(maxWidth, w + 8 + 7 + 6 + 10), height: ceil(fontSize + 10))
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let b = bounds
+        let cap = NSBezierPath(roundedRect: b, xRadius: b.height / 2, yRadius: b.height / 2)
+        color.withAlphaComponent(isDark(self) ? 0.22 : 0.14).setFill()
+        cap.fill()
+        let d: CGFloat = 7
+        color.setFill()
+        NSBezierPath(ovalIn: NSRect(x: 8, y: b.midY - d / 2, width: d, height: d)).fill()
+        let para = NSMutableParagraphStyle()
+        para.lineBreakMode = .byTruncatingTail
+        let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.labelColor,
+                                                    .paragraphStyle: para]
+        let th = ceil(font.ascender - font.descender)
+        let x: CGFloat = 8 + d + 5
+        (text as NSString).draw(with: NSRect(x: x, y: b.midY - th / 2 - font.descender, width: b.width - x - 8, height: th),
+                                options: [.truncatesLastVisibleLine], attributes: attrs)
+    }
+}
+
+/// 统计块：小标签 + 数值
+final class StatBlock: NSStackView {
+    let title: NSTextField
+    let value: NSTextField
+
+    init(_ t: String, titleSize: CGFloat, valueSize: CGFloat, align: NSLayoutConstraint.Attribute) {
+        title = makeLabel(t, size: titleSize, color: .secondaryLabelColor)
+        value = makeLabel(T("noData"), size: valueSize, weight: .medium, mono: true)
+        super.init(frame: .zero)
+        orientation = .vertical
+        alignment = align
+        spacing = 1
+        translatesAutoresizingMaskIntoConstraints = false
+        addArrangedSubview(title)
+        addArrangedSubview(value)
+        if align == .trailing { title.alignment = .right; value.alignment = .right }
+        // 等宽列优先：标题过长时截断（悬停看全文），不撑破 fillEqually
+        title.setContentCompressionResistancePriority(.init(250), for: .horizontal)
+        title.toolTip = t
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    func setText(_ s: String) {
+        let size = value.font?.pointSize ?? 13
+        setAttr(NSAttributedString(string: s, attributes: [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: size, weight: .medium),
+            .foregroundColor: NSColor.labelColor]))
+    }
+
+    func setAttr(_ a: NSAttributedString) { value.setAttrIfChanged(a) }
+
+    /// 功耗 + 充电（bolt 图标 + 充电瓦数）
+    func setPower(_ w: Double?, charge: Double?) {
+        let size = value.font?.pointSize ?? 13
+        let f = NSFont.monospacedDigitSystemFont(ofSize: size, weight: .medium)
+        let s = NSMutableAttributedString(string: w.map { String(format: "%.1f W", $0) } ?? T("noData"),
+                                          attributes: [.font: f, .foregroundColor: NSColor.labelColor])
+        if let c = charge, let bolt = sfSymbol("bolt.fill", size: size * 0.8, weight: .semibold, color: .systemGreen) {
+            let att = NSTextAttachment()
+            att.image = bolt
+            att.bounds = NSRect(x: 0, y: -1, width: bolt.size.width, height: bolt.size.height)
+            s.append(NSAttributedString(string: "  ", attributes: [.font: f]))
+            s.append(NSAttributedString(attachment: att))
+            s.append(NSAttributedString(string: String(format: "%.0f W", c), attributes: [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: size * 0.85, weight: .regular),
+                .foregroundColor: NSColor.secondaryLabelColor]))
+        }
+        setAttr(s)
+    }
+}
+
+/// 大号温度：数字 + 小号单位
+func tempAttr(_ c: Double?, big: CGFloat, small: CGFloat) -> NSAttributedString {
+    let s = NSMutableAttributedString()
+    let bf = NSFont.monospacedDigitSystemFont(ofSize: big, weight: .semibold)
+    guard let c else {
+        s.append(NSAttributedString(string: "—", attributes: [.font: bf, .foregroundColor: NSColor.tertiaryLabelColor]))
+        return s
+    }
+    s.append(NSAttributedString(string: String(format: "%.1f", tDisp(c)),
+                                attributes: [.font: bf, .foregroundColor: NSColor.labelColor]))
+    s.append(NSAttributedString(string: " " + tUnit(), attributes: [
+        .font: NSFont.systemFont(ofSize: small, weight: .regular), .foregroundColor: NSColor.secondaryLabelColor]))
+    return s
+}
+
+// MARK: - 警示横幅
+
+enum AlertAction { case none, install, updateService, updateApp }
+
+struct UIAlert: Equatable {
+    let id: String
+    let text: String
+    let actionTitle: String?
+    let action: AlertAction
+}
+
+/// 浅琥珀底 + 三角警示图标 + 文案（+ 右侧操作字样）。整块可点。
+final class BannerView: NSView {
+    private let icon = NSImageView()
+    private let label: NSTextField
+    private let actionLabel: NSTextField
+    private let width: CGFloat
+    private(set) var alert: UIAlert?
+    var onClick: ((AlertAction) -> Void)?
+
+    init(width: CGFloat, fontSize: CGFloat) {
+        self.width = width
+        label = makeWrapLabel("", size: fontSize, color: .labelColor, width: width - 60)
+        label.maximumNumberOfLines = 3
+        actionLabel = makeLabel("", size: fontSize, weight: .semibold, color: .controlAccentColor)
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        icon.image = sfSymbol("exclamationmark.triangle.fill", size: fontSize + 1, weight: .medium, color: .systemOrange)
+        icon.translatesAutoresizingMaskIntoConstraints = false
+        icon.setContentHuggingPriority(.required, for: .horizontal)
+        actionLabel.setContentHuggingPriority(.required, for: .horizontal)
+        actionLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        for v in [icon, label, actionLabel] { addSubview(v) }
+        NSLayoutConstraint.activate([
+            icon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            icon.centerYAnchor.constraint(equalTo: centerYAnchor),
+            icon.widthAnchor.constraint(equalToConstant: 18),
+            label.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 8),
+            label.topAnchor.constraint(equalTo: topAnchor, constant: 8),
+            label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -8),
+            actionLabel.leadingAnchor.constraint(greaterThanOrEqualTo: label.trailingAnchor, constant: 8),
+            actionLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            actionLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+            widthAnchor.constraint(equalToConstant: width),
+        ])
+        isHidden = true
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    /// 返回布局是否变化（菜单里需要据此重算 item 高度）
+    @discardableResult
+    func configure(_ a: UIAlert?) -> Bool {
+        guard a != alert else { return false }
+        alert = a
+        isHidden = (a == nil)
+        guard let a else { return true }
+        label.stringValue = a.text
+        actionLabel.stringValue = a.actionTitle ?? ""
+        actionLabel.isHidden = (a.actionTitle == nil)
+        let aw = a.actionTitle == nil ? 0 : ceil(actionLabel.intrinsicContentSize.width) + 8
+        label.preferredMaxLayoutWidth = width - 10 - 18 - 8 - aw - 10
+        toolTip = a.text
+        window?.invalidateCursorRects(for: self)
+        needsDisplay = true
+        return true
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.25, dy: 0.25), xRadius: 8, yRadius: 8)
+        (isDark(self) ? NSColor.systemOrange.withAlphaComponent(0.16)
+                      : NSColor.systemYellow.withAlphaComponent(0.20)).setFill()
+        path.fill()
+        path.lineWidth = 0.5
+        NSColor.systemOrange.withAlphaComponent(0.45).setStroke()
+        path.stroke()
+    }
+
+    override func resetCursorRects() {
+        if let a = alert, a.action != .none { addCursorRect(bounds, cursor: .pointingHand) }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard let a = alert, a.action != .none,
+              bounds.contains(convert(event.locationInWindow, from: nil)) else { return }
+        onClick?(a.action)
+    }
+    override func mouseDown(with event: NSEvent) {}       // 吞掉，避免菜单把按下当作选中
+}
+
+// MARK: - 图表时间窗（菜单与面板共享同一个选择）
+
+extension Notification.Name {
+    static let fanctlChartWindow = Notification.Name("io.fanctl.chartWindowChanged")
+}
+
+final class ChartWindowModel: NSObject {
+    static let shared = ChartWindowModel()
+    let options: [(String, Double)] = [(T("win10"), 600), (T("win30"), 1800), (T("win1h"), 3600), (T("win2h"), 7200)]
+    private(set) var windowSec: Double = {
+        let v = UserDefaults.standard.integer(forKey: "chartWindow")
+        return [600, 1800, 3600, 7200].contains(v) ? Double(v) : 1800
+    }()
+    private let controls = NSHashTable<NSSegmentedControl>.weakObjects()
+
+    var title: String { options.first { $0.1 == windowSec }?.0 ?? "" }
+
+    func makeControl(size: NSControl.ControlSize) -> NSSegmentedControl {
+        let s = NSSegmentedControl(labels: options.map { $0.0 }, trackingMode: .selectOne,
+                                   target: self, action: #selector(changed(_:)))
+        s.controlSize = size
+        s.font = .systemFont(ofSize: NSFont.systemFontSize(for: size))
+        s.selectedSegment = options.firstIndex { $0.1 == windowSec } ?? 1
+        s.translatesAutoresizingMaskIntoConstraints = false
+        s.setContentHuggingPriority(.required, for: .horizontal)
+        controls.add(s)
+        return s
+    }
+
+    @objc func changed(_ s: NSSegmentedControl) {
+        guard s.selectedSegment >= 0 else { return }
+        windowSec = options[s.selectedSegment].1
         UserDefaults.standard.set(Int(windowSec), forKey: "chartWindow")
+        for c in controls.allObjects where c !== s { c.selectedSegment = s.selectedSegment }
+        NotificationCenter.default.post(name: .fanctlChartWindow, object: nil)
+    }
+}
+
+// MARK: - 温度/转速历史曲线（只画图与图例；标题与时间窗控件在外部容器）
+
+final class ChartView: NSView {
+    var samples: [Sample] = []
+    var windowSec: Double { ChartWindowModel.shared.windowSec }
+
+    private let padL: CGFloat = 30, padR: CGFloat = 30, padT: CGFloat = 6, padB: CGFloat = 34
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        NotificationCenter.default.addObserver(self, selector: #selector(windowChanged),
+                                               name: .fanctlChartWindow, object: nil)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    @objc func windowChanged() {
         lastSignature = ""
         reload()
     }
@@ -444,25 +973,58 @@ final class ChartView: NSView {
         }
     }
 
+    static let tempColor = NSColor.systemOrange
+    static let fanColor = NSColor.systemTeal
+    static let powerColor = NSColor.systemPurple
+
+    /// 底部模式色条：智能按性格深浅的蓝、手动橙、系统灰
+    private func stripColor(_ s: Sample) -> NSColor {
+        switch s.mode {
+        case "manual":
+            switch s.pf {
+            case "quiet": return NSColor.systemBlue.withAlphaComponent(0.40)
+            case "cool":  return NSColor.systemBlue
+            default:      return NSColor.systemBlue.withAlphaComponent(0.70)
+            }
+        case "auto":   return NSColor.systemBlue.withAlphaComponent(0.25)
+        case "custom": return .systemOrange
+        case "waking", "degraded": return NSColor.systemYellow.withAlphaComponent(0.8)
+        case "battery": return .systemGreen
+        default:       return NSColor.systemGray.withAlphaComponent(0.6)
+        }
+    }
+
     override func draw(_ dirtyRect: NSRect) {
-        NSGraphicsContext.current?.saveGraphicsState()
+        guard let ctx = NSGraphicsContext.current else { return }
+        ctx.saveGraphicsState()
+        defer { ctx.restoreGraphicsState() }          // 所有出口都配对恢复
+
         let plot = NSRect(x: padL, y: padB, width: bounds.width - padL - padR,
                           height: bounds.height - padT - padB)
-        let title = windowOptions.first { $0.1 == windowSec }?.0 ?? ""
-        drawText(T("chartTitle"),
-                 at: NSPoint(x: padL, y: bounds.height - 18), size: 11, color: .labelColor, bold: true)
+        guard plot.width > 20, plot.height > 20 else { return }
+        let plotPath = NSBezierPath(roundedRect: plot, xRadius: 6, yRadius: 6)
+        NSColor.labelColor.withAlphaComponent(isDark(self) ? 0.05 : 0.035).setFill()
+        plotPath.fill()
         drawLegend()
 
         guard samples.count >= 2 else {
-            drawText(T("collecting"), at: NSPoint(x: plot.midX - 40, y: plot.midY),
-                     size: 10, color: .secondaryLabelColor)
+            let s = T("collecting")
+            let f = NSFont.systemFont(ofSize: 11)
+            let sz = (s as NSString).size(withAttributes: [.font: f])
+            drawText(s, at: NSPoint(x: plot.midX - sz.width / 2, y: plot.midY - sz.height / 2),
+                     size: 11, color: .secondaryLabelColor)
             return
         }
 
         let now = Date().timeIntervalSince1970
         let t0 = now - windowSec
-        var lo = floor((samples.map { $0.temp }.min()! - 3) / 5) * 5
-        var hi = ceil((samples.map { $0.temp }.max()! + 3) / 5) * 5
+        let temps = samples.map { $0.temp }
+        var lo = floor((temps.min()! - 3) / 5) * 5
+        var hi = ceil((temps.max()! + 3) / 5) * 5
+        if let tg = targetTemp {                      // 目标温度线始终落在可视范围内
+            lo = min(lo, floor((tg - 3) / 5) * 5)
+            hi = max(hi, ceil((tg + 3) / 5) * 5)
+        }
         lo = max(lo, 20); hi = min(hi, 110)
         if hi - lo < 15 { hi = min(110, lo + 15); lo = hi - 15 }   // 钳位后再保证跨度，防除零
 
@@ -479,81 +1041,121 @@ final class ChartView: NSView {
         func pyWatt(_ v: Double) -> CGFloat { plot.minY + CGFloat(min(v, wMax) / wMax) * plot.height }
         func pyW(_ v: Double) -> CGFloat { pyR(min(fanMin + max(0, v - 8) * ffGain, rpmAxisMax)) }
 
-        func bandColor(_ s: Sample) -> NSColor {
-            if s.mode == "manual" {
-                switch s.pf {                       // 智能调速按性格分深浅
-                case "quiet": return NSColor.systemBlue.withAlphaComponent(0.07)
-                case "cool":  return NSColor.systemBlue.withAlphaComponent(0.28)
-                default:      return NSColor.systemBlue.withAlphaComponent(0.15)
-                }
-            }
-            return modeColor(s.mode).withAlphaComponent(0.15)
-        }
-        var i = 0
-        while i < samples.count {
-            var j = i
-            while j + 1 < samples.count && samples[j + 1].mode == samples[i].mode
-                  && samples[j + 1].pf == samples[i].pf { j += 1 }
-            let x1 = px(samples[i].ts), x2 = max(px(samples[j].ts), x1 + 1)
-            bandColor(samples[i]).setFill()
-            NSRect(x: x1, y: plot.minY, width: x2 - x1, height: plot.height).fill()
-            i = j + 1
-        }
+        let axisColor = NSColor.tertiaryLabelColor
+        let axisFont = NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .regular)
+        func axisW(_ s: String) -> CGFloat { (s as NSString).size(withAttributes: [.font: axisFont]).width }
 
-        NSColor.separatorColor.setStroke()
+        // 目标温度刻度先算好位置，左轴网格标签与它重叠时让位
+        let targetY: CGFloat? = targetTemp.map { pyT($0) }
+
         // 网格线落在显示单位的整数刻度上（°F 每 20 度、°C 每 10 度），位置换算回摄氏
         let step: Double = useFahrenheit() ? 20 : 10
-        let dLo = (tDisp(lo) / step).rounded(.up) * step
-        var dv = dLo
+        var dv = (tDisp(lo) / step).rounded(.up) * step
         while dv <= tDisp(hi) {
             let c = useFahrenheit() ? (dv - 32) * 5 / 9 : dv
-            let g = NSBezierPath(); g.lineWidth = 0.5
-            g.move(to: NSPoint(x: plot.minX, y: pyT(c)))
-            g.line(to: NSPoint(x: plot.maxX, y: pyT(c)))
+            let y = pyT(c)
+            let g = NSBezierPath()
+            g.lineWidth = 0.5
+            g.move(to: NSPoint(x: plot.minX, y: y))
+            g.line(to: NSPoint(x: plot.maxX, y: y))
+            NSColor.labelColor.withAlphaComponent(0.08).setStroke()
             g.stroke()
-            drawText("\(Int(dv))°", at: NSPoint(x: 8, y: pyT(c) - 5), size: 9, color: .secondaryLabelColor)
+            if targetY.map({ abs($0 - y) > 9 }) ?? true {
+                let s = "\(Int(dv))°"
+                drawText(s, at: NSPoint(x: plot.minX - 4 - axisW(s), y: y - 6), font: axisFont, color: axisColor)
+            }
             dv += step
+        }
+        if let tg = targetTemp, let y = targetY {
+            let s = "\(Int(tDisp(tg).rounded()))°"
+            drawText(s, at: NSPoint(x: plot.minX - 4 - axisW(s), y: y - 6), font: axisFont,
+                     color: NSColor.secondaryLabelColor)
         }
         if thermal != nil {
             for f in [0.0, 0.5, 1.0] {
                 drawText(String(format: "%.0fW", wMax * f),
-                         at: NSPoint(x: plot.maxX + 5, y: pyWatt(wMax * f) - 5), size: 9,
-                         color: NSColor.systemTeal.withAlphaComponent(0.9))
+                         at: NSPoint(x: plot.maxX + 4, y: pyWatt(wMax * f) - 6), font: axisFont, color: axisColor)
             }
         } else {
-            for rpm in [0.0, 4000.0, 8000.0] {
-                drawText(rpm == 0 ? "0" : String(format: "%.0fk", rpm / 1000),
-                         at: NSPoint(x: plot.maxX + 5, y: pyR(rpm) - 5), size: 9,
-                         color: NSColor.systemTeal.withAlphaComponent(0.9))
+            // 右轴刻度按 rpmAxisMax 动态生成：取能分成 ≤4 段的最小"整"步长
+            let stepR = [500.0, 1000, 2000, 2500, 5000].first { rpmAxisMax / $0 <= 4 } ?? 5000
+            var r = 0.0
+            while r <= rpmAxisMax + 1 {
+                let s = r == 0 ? "0" : (r.truncatingRemainder(dividingBy: 1000) == 0
+                                        ? String(format: "%.0fk", r / 1000) : String(format: "%.1fk", r / 1000))
+                drawText(s, at: NSPoint(x: plot.maxX + 4, y: pyR(r) - 6), font: axisFont, color: axisColor)
+                r += stepR
             }
         }
-        drawText("-" + title, at: NSPoint(x: plot.minX, y: padB - 12), size: 9, color: .tertiaryLabelColor)
-        drawText(T("now"), at: NSPoint(x: plot.maxX - 34, y: padB - 12), size: 9, color: .tertiaryLabelColor)
+        let wl = "-" + ChartWindowModel.shared.title, nl = T("now")
+        drawText(wl, at: NSPoint(x: plot.minX, y: padB - 14), font: axisFont, color: axisColor)
+        drawText(nl, at: NSPoint(x: plot.maxX - axisW(nl), y: padB - 14), font: axisFont, color: axisColor)
 
-        NSBezierPath(rect: plot).setClip()          // 曲线不越界画到图例/标题上
+        // ---- 绘图区内（圆角裁剪） ----
+        ctx.saveGraphicsState()
+        plotPath.setClip()
+
+        // 模式色条：底部 3pt；数据断口处留空
+        var i = 0
+        while i < samples.count {
+            var j = i
+            while j + 1 < samples.count && samples[j + 1].mode == samples[i].mode
+                  && samples[j + 1].pf == samples[i].pf && samples[j + 1].ts - samples[j].ts <= 20 { j += 1 }
+            // 与下一段相邻（无断口）时延伸到下一段起点，色条首尾相接
+            let next = (j + 1 < samples.count && samples[j + 1].ts - samples[j].ts <= 20) ? j + 1 : j
+            let x1 = px(samples[i].ts), x2 = max(px(samples[next].ts), x1 + 1)
+            stripColor(samples[i]).setFill()
+            NSRect(x: x1, y: plot.minY, width: x2 - x1, height: 3).fill()
+            i = j + 1
+        }
+
+        // 目标温度：水平细虚线
+        if let y = targetY {
+            let tl = NSBezierPath()
+            tl.lineWidth = 1
+            tl.setLineDash([3, 3], count: 2, phase: 0)
+            tl.move(to: NSPoint(x: plot.minX, y: y))
+            tl.line(to: NSPoint(x: plot.maxX, y: y))
+            NSColor.tertiaryLabelColor.setStroke()
+            tl.stroke()
+        }
+
+        // 温度线下方渐变填充（0.25 → 0）
+        let tempPts = samples.map { (px($0.ts), pyT($0.temp), $0.ts) }
+        if let grad = NSGradient(starting: ChartView.tempColor.withAlphaComponent(0),
+                                 ending: ChartView.tempColor.withAlphaComponent(0.25)) {
+            for seg in runs(tempPts) {
+                let p = splinePath(seg, lineWidth: 0)
+                let endX = p.currentPoint.x
+                p.line(to: NSPoint(x: endX, y: plot.minY))
+                p.line(to: NSPoint(x: seg[0].x, y: plot.minY))
+                p.close()
+                grad.draw(in: p, angle: 90)
+            }
+        }
+
         if thermal != nil {
             // 产热（紫虚线）与散热（青实线）同为瓦特：青线在上 = 正在降温
-            NSColor.systemPurple.withAlphaComponent(0.85).setStroke()
+            ChartView.powerColor.withAlphaComponent(0.9).setStroke()
             strokeSeries(samples.map { (px($0.ts), pyWatt($0.w), $0.ts) }, lineWidth: 1.0, dashed: true)
-            NSColor.systemTeal.setStroke()
+            ChartView.fanColor.setStroke()
             strokeSeries(samples.compactMap { s in
                 s.rpm.flatMap { dissipation(rpm: $0, temp: s.temp) }
                      .map { (px(s.ts), pyWatt($0), s.ts) }
-            }, lineWidth: 1.2)
+            }, lineWidth: 1.5)
         } else {
             if samples.contains(where: { $0.w > 0 }) {
-                NSColor.systemPurple.withAlphaComponent(0.85).setStroke()
+                ChartView.powerColor.withAlphaComponent(0.9).setStroke()
                 strokeSeries(samples.map { (px($0.ts), pyW($0.w), $0.ts) }, lineWidth: 1.0, dashed: true)
             }
-            NSColor.systemTeal.setStroke()
+            ChartView.fanColor.setStroke()
             strokeSeries(samples.compactMap { s in
-                s.rpm.map { (px(s.ts), pyR($0), s.ts) } }, lineWidth: 1.0)
+                s.rpm.map { (px(s.ts), pyR($0), s.ts) } }, lineWidth: 1.5)
         }
 
-        NSColor.labelColor.setStroke()
-        strokeSeries(samples.map { (px($0.ts), pyT($0.temp), $0.ts) }, lineWidth: 1.6)
-        NSGraphicsContext.current?.restoreGraphicsState()
-        NSGraphicsContext.current?.saveGraphicsState()
+        ChartView.tempColor.setStroke()
+        strokeSeries(tempPts, lineWidth: 2)
+        ctx.restoreGraphicsState()
     }
 
     /// 按采样间隔切分连续段：数据缺失处留断口，不用直线跨接假装连续
@@ -639,73 +1241,81 @@ final class ChartView: NSView {
         return path
     }
 
+    /// 图例一行：温度 / 转速(散热) / 功耗(产热)
     private func drawLegend() {
-        let f = NSFont.systemFont(ofSize: 9)
-        func w(_ t: String) -> CGFloat { t.size(withAttributes: [.font: f]).width }
-
-        // 上行：背景底纹代表的运行模式
-        let dots: [(NSColor, String)] = [
-            (NSColor.systemBlue.withAlphaComponent(0.30), T("pQuiet")),
-            (NSColor.systemBlue.withAlphaComponent(0.60), T("pBalanced")),
-            (NSColor.systemBlue, T("pCool")),
-            (.systemOrange, T("lgManual")),
-            (.systemGray, T("lgSystem")),
+        let f = NSFont.systemFont(ofSize: 10)
+        func w(_ t: String) -> CGFloat { (t as NSString).size(withAttributes: [.font: f]).width }
+        let lines: [(NSColor, String, Bool, CGFloat)] = [
+            (ChartView.tempColor, T("lgTemp"), false, 2),
+            (ChartView.fanColor, thermal != nil ? T("lgCooling") : T("lgRpm"), false, 1.5),
+            (ChartView.powerColor.withAlphaComponent(0.9), thermal != nil ? T("lgHeat") : T("lgPower"), true, 1.2),
         ]
-        let dotsWidth = dots.reduce(0) { $0 + 7 + 4 + w($1.1) }
-        var gap = max(6, min(14, (bounds.width - padL - 6 - dotsWidth) / CGFloat(dots.count - 1)))
         var x = padL
-        for (c, name) in dots {
-            c.setFill()
-            NSBezierPath(ovalIn: NSRect(x: x, y: 21, width: 7, height: 7)).fill()
-            drawText(name, at: NSPoint(x: x + 11, y: 18), size: 9, color: .secondaryLabelColor)
-            x += 7 + 4 + w(name) + gap
-        }
-
-        // 下行：三条曲线的线型
-        let lines: [(NSColor, String, Bool)] = [
-            (.labelColor, T("lgTemp"), false),
-            (.systemTeal, thermal != nil ? T("lgCooling") : T("lgRpm"), false),
-            (NSColor.systemPurple.withAlphaComponent(0.85),
-             thermal != nil ? T("lgHeat") : T("lgPower"), true),
-        ]
-        let linesWidth = lines.reduce(0) { $0 + 14 + 4 + w($1.1) }
-        gap = max(10, min(24, (bounds.width - padL - 6 - linesWidth) / CGFloat(lines.count - 1)))
-        x = padL
-        for (c, name, dashed) in lines {
+        for (c, name, dashed, lw) in lines {
             c.setStroke()
             let seg = NSBezierPath()
-            seg.lineWidth = 2
-            if dashed { seg.setLineDash([4, 3], count: 2, phase: 0) }
-            seg.move(to: NSPoint(x: x, y: 7)); seg.line(to: NSPoint(x: x + 14, y: 7))
+            seg.lineWidth = lw
+            seg.lineCapStyle = .round
+            if dashed { seg.setLineDash([3, 2.5], count: 2, phase: 0) }
+            seg.move(to: NSPoint(x: x, y: 7.5)); seg.line(to: NSPoint(x: x + 12, y: 7.5))
             seg.stroke()
-            drawText(name, at: NSPoint(x: x + 18, y: 3), size: 9, color: .secondaryLabelColor)
-            x += 14 + 4 + w(name) + gap
+            drawText(name, at: NSPoint(x: x + 16, y: 1), font: f, color: .secondaryLabelColor)
+            x += 16 + w(name) + 14
         }
     }
 
-    private func drawText(_ s: String, at p: NSPoint, size: CGFloat, color: NSColor, bold: Bool = false) {
-        let font = bold ? NSFont.boldSystemFont(ofSize: size) : NSFont.systemFont(ofSize: size)
+    private func drawText(_ s: String, at p: NSPoint, size: CGFloat, color: NSColor) {
+        drawText(s, at: p, font: .systemFont(ofSize: size), color: color)
+    }
+    private func drawText(_ s: String, at p: NSPoint, font: NSFont, color: NSColor) {
         (s as NSString).draw(at: p, withAttributes: [.font: font, .foregroundColor: color])
     }
+}
+
+/// 图表区块：标题行（左标题、右时间窗）+ 图表。菜单与面板共用。
+func chartSection(_ chart: ChartView, height: CGFloat, titleSize: CGFloat,
+                  segSize: NSControl.ControlSize) -> NSStackView {
+    let title = makeLabel(T("chartTitle"), size: titleSize, weight: .semibold,
+                          color: titleSize < 12 ? .secondaryLabelColor : .labelColor)
+    title.setContentHuggingPriority(.init(1), for: .horizontal)
+    title.setContentCompressionResistancePriority(.init(250), for: .horizontal)
+    let seg = ChartWindowModel.shared.makeControl(size: segSize)
+    let head = hStack([title, seg], spacing: 8)
+    chart.translatesAutoresizingMaskIntoConstraints = false
+    chart.heightAnchor.constraint(equalToConstant: height).isActive = true
+    let s = vStack([head, chart], spacing: 6)
+    pinWidth(head, to: s)
+    pinWidth(chart, to: s)
+    return s
 }
 
 // MARK: - 转速控件
 
 final class SpeedControlView: NSView {
-    var actual: Double = fanMin
+    var actual: Double? = nil          // nil = 实际转速未知（电池/系统暂管/停转）：不画实心点
+
     var setpoint: Double?
-    var isEnabled = true
+    var isEnabled = true { didSet { if isEnabled != oldValue { needsDisplay = true } } }
     var dragging = false
     var onPick: ((Int) -> Void)?
     var onDrag: ((Int) -> Void)?
 
-    private let inset: CGFloat = 16
+    private let inset: CGFloat = 9
 
     private var lowEnd: Double { lowRangeOn ? 0 : fanMin }
+    private var trackY: CGFloat { bounds.maxY - 10 }
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        translatesAutoresizingMaskIntoConstraints = false
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var intrinsicContentSize: NSSize { NSSize(width: NSView.noIntrinsicMetric, height: 32) }
 
     private func xFor(_ rpm: Double) -> CGFloat {
         let lo = lowEnd
-        return inset + CGFloat((min(max(rpm, lo), fanMax) - lo) / (fanMax - lo)) * (bounds.width - inset * 2)
+        return inset + CGFloat((min(max(rpm, lo), fanMax) - lo) / max(1, fanMax - lo)) * (bounds.width - inset * 2)
     }
     private func rpmFor(_ x: CGFloat) -> Double {
         let lo = lowEnd
@@ -717,35 +1327,83 @@ final class SpeedControlView: NSView {
         return v
     }
 
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+
     override func draw(_ dirtyRect: NSRect) {
-        let midY = bounds.midY
-        let track = NSBezierPath()
-        track.lineWidth = 3
-        track.lineCapStyle = .round
-        track.move(to: NSPoint(x: inset, y: midY))
-        track.line(to: NSPoint(x: bounds.width - inset, y: midY))
-        (isEnabled ? NSColor.separatorColor : NSColor.separatorColor.withAlphaComponent(0.4)).setStroke()
-        track.stroke()
+        guard let cg = NSGraphicsContext.current?.cgContext else { return }
+        cg.saveGState()
+        defer { cg.restoreGState() }
+        if !isEnabled { cg.setAlpha(0.35); cg.beginTransparencyLayer(auxiliaryInfo: nil) }
+        defer { if !isEnabled { cg.endTransparencyLayer() } }
 
-        let reach = NSBezierPath()
-        reach.lineWidth = 3
-        reach.lineCapStyle = .round
-        reach.move(to: NSPoint(x: inset, y: midY))
-        reach.line(to: NSPoint(x: xFor(actual), y: midY))
-        NSColor.systemTeal.withAlphaComponent(isEnabled ? 0.8 : 0.3).setStroke()
-        reach.stroke()
+        let y = trackY
+        let x0 = inset, x1 = bounds.width - inset
+        let track = NSRect(x: x0, y: y - 2, width: x1 - x0, height: 4)
+        NSColor.labelColor.withAlphaComponent(isDark(self) ? 0.18 : 0.12).setFill()
+        NSBezierPath(roundedRect: track, xRadius: 2, yRadius: 2).fill()
 
-        if let sp = setpoint {
+        if let a = actual {
+            ChartView.fanColor.setFill()
+            NSBezierPath(roundedRect: NSRect(x: x0, y: y - 2, width: max(4, xFor(a) - x0), height: 4),
+                         xRadius: 2, yRadius: 2).fill()
+        }
+
+        // 低转区死区（0~spinFloor）：斜纹，表示不可驻留
+        if lowRangeOn && spinFloor > 0 {
+            let dz = NSRect(x: x0, y: y - 2, width: xFor(spinFloor) - x0, height: 4)
+            NSGraphicsContext.current?.saveGraphicsState()
+            NSBezierPath(roundedRect: dz, xRadius: 2, yRadius: 2).setClip()
+            NSColor.windowBackgroundColor.withAlphaComponent(0.55).setFill()
+            dz.fill()
+            let hatch = NSBezierPath()
+            hatch.lineWidth = 1
+            var hx = dz.minX - 6
+            while hx < dz.maxX + 6 {
+                hatch.move(to: NSPoint(x: hx, y: dz.minY))
+                hatch.line(to: NSPoint(x: hx + 4, y: dz.maxY))
+                hx += 3
+            }
+            NSColor.secondaryLabelColor.withAlphaComponent(0.5).setStroke()
+            hatch.stroke()
+            NSGraphicsContext.current?.restoreGraphicsState()
+        }
+
+        if let sp = setpoint {            // 手动目标：空心橙环
             let x = xFor(sp)
-            let ring = NSBezierPath(ovalIn: NSRect(x: x - 7, y: midY - 7, width: 14, height: 14))
+            let ring = NSBezierPath(ovalIn: NSRect(x: x - 7, y: y - 7, width: 14, height: 14))
             ring.lineWidth = 2
             NSColor.systemOrange.setStroke()
             ring.stroke()
         }
 
-        let ax = xFor(actual)
-        NSColor.systemTeal.setFill()
-        NSBezierPath(ovalIn: NSRect(x: ax - 5, y: midY - 5, width: 10, height: 10)).fill()
+        // 实际转速：实心圆点 + 白描边 + 细阴影
+        if let a = actual {
+            let ax = xFor(a)
+            NSGraphicsContext.current?.saveGraphicsState()
+            let sh = NSShadow()
+            sh.shadowColor = NSColor.black.withAlphaComponent(0.3)
+            sh.shadowBlurRadius = 2
+            sh.shadowOffset = NSSize(width: 0, height: -0.5)
+            sh.set()
+            let knob = NSBezierPath(ovalIn: NSRect(x: ax - 6, y: y - 6, width: 12, height: 12))
+            ChartView.fanColor.setFill()
+            knob.fill()
+            NSGraphicsContext.current?.restoreGraphicsState()
+            knob.lineWidth = 1.5
+            NSColor.white.setStroke()
+            knob.stroke()
+        }
+
+        // 两端刻度
+        let f = NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .regular)
+        let attrs: [NSAttributedString.Key: Any] = [.font: f, .foregroundColor: NSColor.tertiaryLabelColor]
+        let lo = "\(Int(lowEnd))", hi = "\(Int(fanMax))"
+        (lo as NSString).draw(at: NSPoint(x: x0 - 2, y: 0), withAttributes: attrs)
+        let hw = (hi as NSString).size(withAttributes: attrs).width
+        (hi as NSString).draw(at: NSPoint(x: x1 - hw + 2, y: 0), withAttributes: attrs)
     }
 
     override func mouseDown(with event: NSEvent) { handle(event, final: false) }
@@ -763,175 +1421,475 @@ final class SpeedControlView: NSView {
     }
 }
 
+/// 转速数值文案：手动且实际与目标相差较大时显示 "实际 → 目标"
+func speedText(_ st: FanStatus?) -> String {
+    guard let st, !st.stale else { return T("noData") }
+    if let a = st.act, st.mode == "custom", let r = st.rpm, abs(a - r) > 150 {
+        return "\(Int(a)) → \(Int(r)) RPM"
+    }
+    return st.act.map { "\(Int($0)) RPM" } ?? T("noData")
+}
+
+func makeModeSeg(size: NSControl.ControlSize, target: AnyObject, action: Selector) -> NSSegmentedControl {
+    let s = NSSegmentedControl(labels: [T("segSmart"), T("segManual"), T("segSystem")],
+                               trackingMode: .selectOne, target: target, action: action)
+    s.controlSize = size
+    s.segmentDistribution = .fillEqually
+    s.translatesAutoresizingMaskIntoConstraints = false
+    return s
+}
+
+func makeProfileSeg(size: NSControl.ControlSize, target: AnyObject, action: Selector) -> NSSegmentedControl {
+    let s = NSSegmentedControl(labels: [T("pQuiet"), T("pBalanced"), T("pCool")],
+                               trackingMode: .selectOne, target: target, action: action)
+    s.controlSize = size
+    s.segmentDistribution = .fillEqually
+    s.translatesAutoresizingMaskIntoConstraints = false
+    return s
+}
+
+let profileCodes = ["quiet", "balanced", "cool"]
+
+// MARK: - 菜单内容（自定义 view 的菜单项；快照模式也复用）
+
+/// 菜单项宿主：固定宽度，高度按内容 fittingSize 计算
+final class MenuHostView: NSView {
+    let content: NSView
+    let insets: NSEdgeInsets
+
+    init(width: CGFloat, content: NSView, insets: NSEdgeInsets) {
+        self.content = content
+        self.insets = insets
+        super.init(frame: NSRect(x: 0, y: 0, width: width, height: 10))
+        content.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(content)
+        NSLayoutConstraint.activate([
+            content.leadingAnchor.constraint(equalTo: leadingAnchor, constant: insets.left),
+            content.topAnchor.constraint(equalTo: topAnchor, constant: insets.top),
+            content.widthAnchor.constraint(equalToConstant: width - insets.left - insets.right),
+        ])
+        fit()
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    override var isFlipped: Bool { true }
+
+    @discardableResult
+    func fit() -> Bool {
+        let h = ceil(content.fittingSize.height) + insets.top + insets.bottom
+        guard abs(frame.height - h) > 0.5 else { return false }
+        setFrameSize(NSSize(width: frame.width, height: h))
+        return true
+    }
+}
+
+final class MenuContent: NSObject {
+    static let width: CGFloat = 320
+    weak var app: AppDelegate?
+
+    let tempLabel = makeLabel("--", size: 30, weight: .semibold, mono: true)
+    let pill = StatusPill()
+    let fanStat = StatBlock(T("statFan"), titleSize: 10, valueSize: 13, align: .trailing)
+    let powerStat = StatBlock(T("statPower"), titleSize: 10, valueSize: 13, align: .trailing)
+    let chart = ChartView(frame: .zero)
+    let speed = SpeedControlView(frame: .zero)
+    let speedValue = makeLabel(T("noData"), size: 12, weight: .medium, mono: true)
+    var modeSeg: NSSegmentedControl!
+    var profileSeg: NSSegmentedControl!
+    var bannerViews: [BannerView] = []
+
+    var headerHost: MenuHostView!
+    var bannerHosts: [MenuHostView] = []
+    var chartHost: MenuHostView!
+    var speedHost: MenuHostView!
+    var modeHost: MenuHostView!
+
+    static let bannerSlots = 4
+
+    init(app: AppDelegate) {
+        self.app = app
+        super.init()
+        let w = MenuContent.width
+        let side: CGFloat = 14
+
+        // 1. 仪表头部
+        pill.maxWidth = 190
+        let left = vStack([tempLabel, pill], spacing: 5)
+        let right = vStack([fanStat, powerStat], spacing: 6, align: .trailing)
+        right.setContentHuggingPriority(.required, for: .horizontal)
+        let header = hStack([left, flexSpacer(), right], spacing: 8, align: .centerY)
+        headerHost = MenuHostView(width: w, content: header,
+                                  insets: NSEdgeInsets(top: 8, left: side, bottom: 8, right: side))
+
+        // 2. 警示横幅（预留固定槽位，按需显隐）
+        for _ in 0..<MenuContent.bannerSlots {
+            let b = BannerView(width: w - 2 * 10, fontSize: 11.5)
+            b.onClick = { [weak self] a in self?.app?.performAlert(a) }
+            bannerViews.append(b)
+            bannerHosts.append(MenuHostView(width: w, content: b,
+                                            insets: NSEdgeInsets(top: 3, left: 10, bottom: 3, right: 10)))
+        }
+
+        // 3. 图表
+        chartHost = MenuHostView(width: w, content: chartSection(chart, height: 150, titleSize: 11, segSize: .mini),
+                                 insets: NSEdgeInsets(top: 6, left: side, bottom: 4, right: side))
+
+        // 4. 转速滑杆
+        let speedTitle = makeLabel(T("fanSpeed"), size: 11, weight: .semibold, color: .secondaryLabelColor)
+        speedTitle.setContentHuggingPriority(.init(1), for: .horizontal)
+        speedValue.alignment = .right
+        speedValue.setContentHuggingPriority(.required, for: .horizontal)
+        let speedHead = hStack([speedTitle, speedValue])
+        let speedBox = vStack([speedHead, speed], spacing: 4)
+        pinWidth(speedHead, to: speedBox)
+        pinWidth(speed, to: speedBox)
+        speedHost = MenuHostView(width: w, content: speedBox,
+                                 insets: NSEdgeInsets(top: 6, left: side, bottom: 4, right: side))
+        speed.onDrag = { [weak self] rpm in
+            self?.speedValue.stringValue = "\(rpm) RPM · \(T("releaseApply"))"
+        }
+        speed.onPick = { [weak self] rpm in
+            self?.speedValue.stringValue = "\(rpm) RPM"
+            self?.app?.pickSpeed(rpm)
+        }
+
+        // 5. 模式分段 + 性格分段
+        modeSeg = makeModeSeg(size: .regular, target: self, action: #selector(modeClicked(_:)))
+        profileSeg = makeProfileSeg(size: .small, target: self, action: #selector(profileClicked(_:)))
+        let modeBox = vStack([modeSeg, profileSeg], spacing: 7)
+        pinWidth(modeSeg, to: modeBox)
+        pinWidth(profileSeg, to: modeBox)
+        modeHost = MenuHostView(width: w, content: modeBox,
+                                insets: NSEdgeInsets(top: 6, left: side, bottom: 6, right: side))
+    }
+
+    @objc func modeClicked(_ s: NSSegmentedControl) { app?.pickMode(s.selectedSegment) }
+    @objc func profileClicked(_ s: NSSegmentedControl) {
+        guard s.selectedSegment >= 0 else { return }
+        app?.pickProfile(profileCodes[s.selectedSegment])
+    }
+
+    private var lastTempKey = ""
+
+    /// 返回横幅布局是否变化
+    @discardableResult
+    func update(_ st: FanStatus?, alerts: [UIAlert], shownMode: Int, shownProfile: String) -> Bool {
+        let tk = "\(st?.temp ?? -1)|\(tUnit())"
+        if tk != lastTempKey { lastTempKey = tk; tempLabel.attributedStringValue = tempAttr(st?.stale == false ? st?.temp : nil, big: 30, small: 15) }
+        let (c, t, short) = statusPill(st)
+        pill.set(c, t, short: short)
+        fanStat.setText(st.flatMap { $0.stale ? nil : $0.act }.map { "\(Int($0)) RPM" } ?? T("noData"))
+        powerStat.setPower(st?.stale == false ? st?.power : nil, charge: st?.stale == false ? st?.chargeW : nil)
+
+        var changed = false
+        for (i, b) in bannerViews.enumerated() where b.configure(i < alerts.count ? alerts[i] : nil) {
+            changed = true
+            bannerHosts[i].fit()
+        }
+
+        let ok = st?.controllable ?? false
+        if !speed.dragging {
+            speed.actual = st?.stale == false ? st?.act : nil
+            speed.setpoint = (st?.mode == "custom") ? st?.rpm : nil
+            speed.isEnabled = ok
+            speed.needsDisplay = true
+            speedValue.setStringIfChanged(speedText(st))
+        }
+        modeSeg.isEnabled = ok
+        if modeSeg.selectedSegment != shownMode { modeSeg.selectedSegment = shownMode }
+        profileSeg.isEnabled = ok && shownMode == 0
+        let pi = profileCodes.firstIndex(of: shownProfile) ?? 1
+        if profileSeg.selectedSegment != pi { profileSeg.selectedSegment = pi }
+        return changed
+    }
+}
+
 // MARK: - 控制面板窗口
 
 final class FlippedView: NSView { override var isFlipped: Bool { true } }
 
+/// 面板文档视图；快照模式下自己画窗口底色（NSVisualEffectView 渲染不进 cacheDisplay）
+final class PanelDocView: NSView {
+    var paintsBackground = false
+    override var isFlipped: Bool { true }
+    override func draw(_ dirtyRect: NSRect) {
+        if paintsBackground { NSColor.windowBackgroundColor.setFill(); bounds.fill() }
+    }
+}
+
 final class PanelController: NSObject, NSWindowDelegate {
+    static let width: CGFloat = 440
+    static let pad: CGFloat = 20
+    static var inner: CGFloat { width - 2 * pad - 2 * CardView.pad }   // 卡片内容宽 372
+
     weak var app: AppDelegate?
     let window: NSWindow
-    let tempBig = NSTextField(labelWithString: "--")
-    let subLine = NSTextField(labelWithString: "--")
-    let chart = ChartView(frame: NSRect(x: 24, y: 96, width: 340, height: 196))
-    let speedLabel = NSTextField(labelWithString: "--")
-    let speed = SpeedControlView(frame: NSRect(x: 24, y: 362, width: 340, height: 24))
-    var smartPop: NSPopUpButton!
+    let doc = PanelDocView()
+    let stack = NSStackView()
+
+    let tempBig = makeLabel("--", size: 44, weight: .semibold, mono: true)
+    let pill = StatusPill()
+    let fanStat = StatBlock(T("statFanSpeed"), titleSize: 11, valueSize: 15, align: .leading)
+    let powerStat = StatBlock(T("sysPower"), titleSize: 11, valueSize: 15, align: .leading)
+    let targetStat = StatBlock(T("targetTemp"), titleSize: 11, valueSize: 15, align: .leading)
+    var banners: [BannerView] = []
+    let chart = ChartView(frame: .zero)
+    var modeSeg: NSSegmentedControl!
+    var profileSeg: NSSegmentedControl!
+    let speed = SpeedControlView(frame: .zero)
+    let speedValue = makeLabel(T("noData"), size: 13, weight: .medium, mono: true)
+    var maxBtn: NSButton!
+    let lowBox = NSButton(checkboxWithTitle: T("lowRange"), target: nil, action: nil)
+    let loginSw = NSSwitch()
+    let iconSw = NSSwitch()
+    let powerSw = NSSwitch()
+    let keepSw = NSSwitch()
     var unitSeg: NSSegmentedControl!
-    let loginBox = NSButton(checkboxWithTitle: T("loginStart"), target: nil, action: nil)
-    let iconBox  = NSButton(checkboxWithTitle: T("showIcon"), target: nil, action: nil)
-    let powerBox = NSButton(checkboxWithTitle: T("showPower"), target: nil, action: nil)
-    let lowBox   = NSButton(checkboxWithTitle: T("lowRange"), target: nil, action: nil)
+    var langPop: NSPopUpButton!
+    let footerVer = makeLabel("", size: 11, color: .tertiaryLabelColor)
     var timer: Timer?
 
-    private func sectionLabel(_ text: String, y: CGFloat) -> NSTextField {
-        let l = NSTextField(labelWithString: text)
-        l.font = .systemFont(ofSize: 11, weight: .semibold)
-        l.textColor = .secondaryLabelColor
-        l.frame = NSRect(x: 24, y: y, width: 340, height: 15)
-        return l
-    }
-
-    private func separator(y: CGFloat) -> NSBox {
-        let b = NSBox(frame: NSRect(x: 24, y: y, width: 340, height: 1))
-        b.boxType = .separator
-        return b
-    }
-
-    init(app: AppDelegate) {
+    init(app: AppDelegate, snapshot: Bool = false) {
         self.app = app
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 388, height: 748),
-                          styleMask: [.titled, .closable, .miniaturizable],
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: PanelController.width, height: 720),
+                          styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
                           backing: .buffered, defer: false)
         super.init()
         window.title = "Fanctl"
-        if #available(macOS 11.0, *) { window.subtitle = "v\(appVersion)" }
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.isMovableByWindowBackground = true
         window.isReleasedWhenClosed = false
         window.delegate = self
-        let root = FlippedView(frame: NSRect(x: 0, y: 0, width: 388, height: 748))
 
-        tempBig.font = .monospacedDigitSystemFont(ofSize: 40, weight: .semibold)
-        tempBig.frame = NSRect(x: 24, y: 16, width: 260, height: 48)
-        root.addSubview(tempBig)
-        subLine.font = .systemFont(ofSize: 13)
-        subLine.textColor = .secondaryLabelColor
-        subLine.frame = NSRect(x: 26, y: 64, width: 340, height: 18)
-        root.addSubview(subLine)
+        let fx = NSVisualEffectView()
+        fx.material = .windowBackground
+        fx.blendingMode = .behindWindow
+        fx.state = .followsWindowActiveState
+        window.contentView = fx
 
-        root.addSubview(chart)
+        let scroll = NSScrollView()
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.automaticallyAdjustsContentInsets = false
+        fx.addSubview(scroll)
+        NSLayoutConstraint.activate([
+            scroll.leadingAnchor.constraint(equalTo: fx.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: fx.trailingAnchor),
+            scroll.topAnchor.constraint(equalTo: fx.topAnchor),
+            scroll.bottomAnchor.constraint(equalTo: fx.bottomAnchor),
+        ])
+        doc.translatesAutoresizingMaskIntoConstraints = false
+        doc.paintsBackground = snapshot
+        scroll.documentView = doc
+        NSLayoutConstraint.activate([
+            doc.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
+            doc.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
+            doc.widthAnchor.constraint(equalToConstant: PanelController.width),
+        ])
 
-        root.addSubview(separator(y: 306))
-        root.addSubview(sectionLabel(T("fanSpeed"), y: 318))
-        speedLabel.font = .monospacedDigitSystemFont(ofSize: 15, weight: .medium)
-        speedLabel.frame = NSRect(x: 24, y: 336, width: 340, height: 20)
-        root.addSubview(speedLabel)
-        speed.onDrag = { [weak self] rpm in
-            self?.speedLabel.stringValue = "\(rpm) RPM · \(T("manual"))（\(T("releaseApply"))）"
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 14
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        // 透明标题栏下内容延伸到顶：顶部额外让出标题栏高度（快照没有标题栏）
+        let titlebarH = snapshot ? 0 : max(0, window.frame.height - window.contentLayoutRect.height)
+        let p = PanelController.pad
+        stack.edgeInsets = NSEdgeInsets(top: p + titlebarH, left: p, bottom: p, right: p)
+        doc.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: doc.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: doc.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: doc.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: doc.bottomAnchor),
+        ])
+
+        let blocks: [NSView] = [statusCard()] + makeBanners() + [chartCard(), fanCard(), settingsCard(), footer()]
+        for b in blocks {
+            stack.addArrangedSubview(b)
+            pinWidth(b, to: stack, inset: 2 * p)
         }
+        stack.setCustomSpacing(8, after: blocks[0])
+        for b in banners { stack.setCustomSpacing(8, after: b) }
+        fitWindow()
+        window.center()
+    }
+
+    // MARK: 卡片
+
+    private func cardTitle(_ s: String) -> NSTextField {
+        makeLabel(s, size: 13, weight: .semibold)
+    }
+
+    private func statusCard() -> NSView {
+        let caption = makeLabel(T("cpuTemp"), size: 11, color: .secondaryLabelColor)
+        let tempCol = vStack([tempBig, caption], spacing: 0)
+        pill.maxWidth = 260
+        let pillCol = vStack([pill], spacing: 0, align: .trailing)
+        let top = hStack([tempCol, flexSpacer(), pillCol], spacing: 10, align: .top)
+        let stats = NSStackView(views: [fanStat, powerStat, targetStat])
+        stats.orientation = .horizontal
+        stats.distribution = .fillEqually
+        stats.spacing = 10
+        stats.translatesAutoresizingMaskIntoConstraints = false
+        return CardView([top, HairlineView(), stats], spacing: 12)
+    }
+
+    private func makeBanners() -> [NSView] {
+        banners = (0..<MenuContent.bannerSlots).map { _ in
+            let b = BannerView(width: PanelController.width - 2 * PanelController.pad, fontSize: 12)
+            b.onClick = { [weak self] a in self?.app?.performAlert(a) }
+            return b
+        }
+        return banners
+    }
+
+    private func chartCard() -> NSView {
+        CardView([chartSection(chart, height: 190, titleSize: 13, segSize: .small)], spacing: 0)
+    }
+
+    private func fanCard() -> NSView {
+        let inner = PanelController.inner
+        maxBtn = NSButton(title: T("maxSpeed"), target: self, action: #selector(maxClicked))
+        maxBtn.bezelStyle = .rounded
+        maxBtn.controlSize = .small
+        maxBtn.font = .systemFont(ofSize: 11)
+        maxBtn.image = sfSymbol("wind", size: 11)
+        maxBtn.imagePosition = .imageLeading
+        maxBtn.setContentHuggingPriority(.required, for: .horizontal)
+        let title = cardTitle(T("fanControl"))
+        title.setContentHuggingPriority(.init(1), for: .horizontal)
+        let head = hStack([title, maxBtn])
+
+        modeSeg = makeModeSeg(size: .large, target: self, action: #selector(modeClicked(_:)))
+        profileSeg = makeProfileSeg(size: .regular, target: self, action: #selector(profileClicked(_:)))
+        profileSeg.widthAnchor.constraint(equalToConstant: 230).isActive = true
+        let profLabel = makeLabel(T("profile"), size: 13)
+        profLabel.setContentHuggingPriority(.init(1), for: .horizontal)
+        let profRow = hStack([profLabel, profileSeg], spacing: 12)
+
+        speedValue.alignment = .right
+        speedValue.setContentHuggingPriority(.required, for: .horizontal)
+        speedValue.widthAnchor.constraint(greaterThanOrEqualToConstant: 92).isActive = true
+        speed.setContentHuggingPriority(.init(1), for: .horizontal)
+        let speedRow = hStack([speed, speedValue], spacing: 10, align: .top)
+        speed.onDrag = { [weak self] rpm in self?.speedValue.stringValue = "\(rpm) RPM" }
         speed.onPick = { [weak self] rpm in
-            self?.app?.writeCmd("set \(rpm)")
-            self?.speedLabel.stringValue = "\(rpm) RPM · \(T("manual"))"
-        }
-        root.addSubview(speed)
-
-        let bw: CGFloat = (340 - 16) / 3
-        smartPop = NSPopUpButton(frame: NSRect(x: 24, y: 402, width: bw + 14, height: 32), pullsDown: true)
-        smartPop.addItem(withTitle: T("smart"))
-        for (code, key) in [("quiet", "pQuiet"), ("balanced", "pBalanced"), ("cool", "pCool")] {
-            smartPop.addItem(withTitle: T(key))
-            smartPop.lastItem?.representedObject = code
-            smartPop.lastItem?.target = self
-            smartPop.lastItem?.action = #selector(panelPickProfile(_:))
-        }
-        root.addSubview(smartPop)
-        for (i, (title, verb)) in [(T("maxSpeed"), "max"), (T("restoreSys"), "pause")].enumerated() {
-            let b = NSButton(title: title, target: self, action: #selector(modeButton(_:)))
-            b.bezelStyle = .rounded
-            b.controlSize = .large
-            b.font = .systemFont(ofSize: 12)
-            b.identifier = NSUserInterfaceItemIdentifier(verb)
-            b.frame = NSRect(x: 24 + 14 + CGFloat(i + 1) * (bw + 8), y: 402, width: bw - 7, height: 32)
-            root.addSubview(b)
+            self?.speedValue.stringValue = "\(rpm) RPM"
+            self?.app?.pickSpeed(rpm)
         }
 
-        root.addSubview(separator(y: 444))
-        root.addSubview(sectionLabel(T("settings"), y: 446))
-        loginBox.frame = NSRect(x: 24, y: 478, width: 340, height: 20)
-        loginBox.target = self; loginBox.action = #selector(toggleLogin)
-        iconBox.frame = NSRect(x: 24, y: 502, width: 340, height: 20)
-        iconBox.target = self; iconBox.action = #selector(toggleIcon)
-        powerBox.frame = NSRect(x: 24, y: 526, width: 340, height: 20)
-        powerBox.target = self; powerBox.action = #selector(togglePower)
-        lowBox.frame = NSRect(x: 24, y: 550, width: 340, height: 20)
-        lowBox.target = self; lowBox.action = #selector(toggleLowRange)
-        let lowHint = NSTextField(wrappingLabelWithString: T("lowRangeHint"))
-        lowHint.font = .systemFont(ofSize: 11)
-        lowHint.textColor = .tertiaryLabelColor
-        lowHint.frame = NSRect(x: 42, y: 572, width: 322, height: 30)
-        root.addSubview(loginBox)
-        root.addSubview(iconBox)
-        root.addSubview(powerBox)
-        root.addSubview(lowBox)
-        root.addSubview(lowHint)
-        let unitLabel = NSTextField(labelWithString: "🌡 " + T("tempUnit"))
-        unitLabel.font = .systemFont(ofSize: 13)
-        unitLabel.frame = NSRect(x: 24, y: 554, width: 110, height: 20)
-        root.addSubview(unitLabel)
-        unitSeg = NSSegmentedControl(labels: [T("unitAuto"), "°C", "°F"],
-                                     trackingMode: .selectOne, target: self,
-                                     action: #selector(pickUnit(_:)))
-        unitSeg.frame = NSRect(x: 138, y: 550, width: 226, height: 26)
+        lowBox.target = self
+        lowBox.action = #selector(toggleLowRange)
+        lowBox.font = .systemFont(ofSize: 13)
+        let lowHint = makeWrapLabel(T("lowRangeHint"), size: 11, color: .secondaryLabelColor, width: inner - 20)
+        let lowHintRow = hStack([spacerFixed(20), lowHint], spacing: 0, align: .top)
+        let lowBlock = vStack([lowBox, lowHintRow], spacing: 3)
+
+        let card = CardView([head, modeSeg, profRow, speedRow, HairlineView(), lowBlock], spacing: 12)
+        return card
+    }
+
+    private func spacerFixed(_ w: CGFloat) -> NSView {
+        let v = NSView()
+        v.translatesAutoresizingMaskIntoConstraints = false
+        v.widthAnchor.constraint(equalToConstant: w).isActive = true
+        return v
+    }
+
+    /// 表单行：左标签 + 右控件（标签过长时换行，不压控件）
+    private func formRow(_ title: String, _ control: NSView, controlWidth: CGFloat, hint: String? = nil) -> NSView {
+        let inner = PanelController.inner
+        let label = makeWrapLabel(title, size: 13, color: .labelColor, width: inner - controlWidth - 12)
+        label.setContentHuggingPriority(.init(1), for: .horizontal)
+        label.setContentCompressionResistancePriority(.init(250), for: .horizontal)
+        control.translatesAutoresizingMaskIntoConstraints = false
+        control.setContentHuggingPriority(.required, for: .horizontal)
+        control.setContentCompressionResistancePriority(.required, for: .horizontal)
+        let row = hStack([label, control], spacing: 12)
+        guard let hint else { return row }
+        let h = makeWrapLabel(hint, size: 11, color: .secondaryLabelColor, width: inner)
+        let v = vStack([row, h], spacing: 4)
+        pinWidth(row, to: v)
+        return v
+    }
+
+    private func settingsCard() -> NSView {
+        for (sw, sel) in [(loginSw, #selector(toggleLogin)), (iconSw, #selector(toggleIcon)),
+                          (powerSw, #selector(togglePower)), (keepSw, #selector(toggleKeep))] {
+            sw.controlSize = .small
+            sw.target = self
+            sw.action = sel
+        }
+        unitSeg = NSSegmentedControl(labels: [T("unitAuto"), "°C", "°F"], trackingMode: .selectOne,
+                                     target: self, action: #selector(pickUnit(_:)))
+        unitSeg.segmentDistribution = .fillEqually
+        unitSeg.widthAnchor.constraint(equalToConstant: 190).isActive = true
         unitSeg.selectedSegment = ["auto", "c", "f"].firstIndex(
             of: UserDefaults.standard.string(forKey: tempUnitKey) ?? "auto") ?? 0
-        root.addSubview(unitSeg)
 
-        let langLabel = NSTextField(labelWithString: "🌐 " + T("language"))
-        langLabel.font = .systemFont(ofSize: 13)
-        langLabel.frame = NSRect(x: 24, y: 584, width: 110, height: 20)
-        root.addSubview(langLabel)
-        let pop = NSPopUpButton(frame: NSRect(x: 138, y: 580, width: 226, height: 26))
+        langPop = NSPopUpButton(frame: .zero, pullsDown: false)
         let current = UserDefaults.standard.string(forKey: langOverrideKey)
         for (code, name) in langChoices {
-            pop.addItem(withTitle: code == nil ? T("langSystem") : name)
-            pop.lastItem?.representedObject = code as Any?
-            if code == current { pop.select(pop.lastItem) }
+            langPop.addItem(withTitle: code == nil ? T("langSystem") : name)
+            langPop.lastItem?.representedObject = code as Any?
+            if code == current { langPop.select(langPop.lastItem) }
         }
-        pop.target = self
-        pop.action = #selector(pickLangPopup(_:))
-        root.addSubview(pop)
+        langPop.target = self
+        langPop.action = #selector(pickLangPopup(_:))
+        langPop.widthAnchor.constraint(equalToConstant: 190).isActive = true
 
-        let hint = NSTextField(wrappingLabelWithString: T("hint"))
-        hint.frame = NSRect(x: 24, y: 612, width: 340, height: 44)
-        hint.font = .systemFont(ofSize: 11)
-        hint.textColor = .tertiaryLabelColor
-        root.addSubview(hint)
+        let swW: CGFloat = 40
+        let rows: [NSView] = [
+            formRow(T("loginStart"), loginSw, controlWidth: swW),
+            formRow(T("showIcon"), iconSw, controlWidth: swW, hint: T("hint")),
+            formRow(T("showPower"), powerSw, controlWidth: swW),
+            formRow(T("keepRunning"), keepSw, controlWidth: swW, hint: T("keepRunningHint")),
+            formRow(T("tempUnit"), unitSeg, controlWidth: 190),
+            formRow(T("language"), langPop, controlWidth: 190),
+        ]
+        var views: [NSView] = [cardTitle(T("settings"))]
+        for (i, r) in rows.enumerated() {
+            if i > 0 { views.append(HairlineView()) }
+            views.append(r)
+        }
+        return CardView(views, spacing: 10)
+    }
 
-        let mail = NSButton(title: "✉ \(feedbackEmail)", target: self, action: #selector(openMail))
-        mail.isBordered = false
-        mail.contentTintColor = .linkColor
-        mail.font = .systemFont(ofSize: 11)
-        mail.frame = NSRect(x: 20, y: 662, width: 200, height: 18)
-        let site = NSButton(title: "🌐 tomeageer.com", target: self, action: #selector(openSite))
-        site.isBordered = false
-        site.contentTintColor = .linkColor
-        site.font = .systemFont(ofSize: 11)
-        site.frame = NSRect(x: 228, y: 662, width: 140, height: 18)
-        root.addSubview(mail)
-        root.addSubview(site)
+    private func linkButton(_ title: String, _ sel: Selector) -> NSButton {
+        let b = NSButton(title: title, target: self, action: sel)
+        b.isBordered = false
+        b.attributedTitle = NSAttributedString(string: title, attributes: [
+            .font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.linkColor])
+        b.translatesAutoresizingMaskIntoConstraints = false
+        b.setContentHuggingPriority(.required, for: .horizontal)
+        b.setContentCompressionResistancePriority(.required, for: .horizontal)
+        return b
+    }
 
-        let ver = NSTextField(labelWithString: "Fanctl v\(appVersion)")
-        ver.font = .systemFont(ofSize: 11)
-        ver.textColor = .tertiaryLabelColor
-        ver.frame = NSRect(x: 24, y: 688, width: 150, height: 16)
-        root.addSubview(ver)
-        let upd = NSButton(title: T("checkUpdate"), target: self, action: #selector(checkUpd))
-        upd.isBordered = false
-        upd.contentTintColor = .linkColor
-        upd.font = .systemFont(ofSize: 11)
-        upd.frame = NSRect(x: 228, y: 686, width: 140, height: 18)
-        root.addSubview(upd)
+    private func footer() -> NSView {
+        footerVer.setContentHuggingPriority(.init(1), for: .horizontal)
+        footerVer.setContentCompressionResistancePriority(.init(250), for: .horizontal)
+        let links = [linkButton(T("checkUpdateShort"), #selector(checkUpd)),
+                     linkButton(T("feedbackShort"), #selector(openMail)),
+                     linkButton(T("website"), #selector(openSite))]
+        return hStack([footerVer] + links, spacing: 12)
+    }
 
-        window.contentView = root
-        window.center()
+    // MARK: 窗口
+
+    /// 窗口高度贴合内容；超过屏幕高度时由滚动视图承接
+    func fitWindow() {
+        doc.layoutSubtreeIfNeeded()
+        let h = ceil(stack.fittingSize.height)
+        let maxH = ((window.screen ?? NSScreen.main)?.visibleFrame.height ?? 900) - 20
+        let newH = min(h, maxH)
+        var f = window.frame
+        guard abs(f.height - newH) > 1 else { return }
+        f.origin.y += f.height - newH
+        f.size.height = newH
+        window.setFrame(f, display: window.isVisible)
     }
 
     func show() {
@@ -957,43 +1915,51 @@ final class PanelController: NSObject, NSWindowDelegate {
     }
 
     func syncChecks() {
-        loginBox.state = FileManager.default.fileExists(atPath: AppDelegate.agentPlistPath) ? .on : .off
-        iconBox.state = AppDelegate.menuIconShown() ? .on : .off
-        powerBox.state = AppDelegate.showPowerInBar() ? .on : .off
+        loginSw.state = FileManager.default.fileExists(atPath: AppDelegate.agentPlistPath) ? .on : .off
+        iconSw.state = AppDelegate.menuIconShown() ? .on : .off
+        powerSw.state = AppDelegate.showPowerInBar() ? .on : .off
+        keepSw.state = UserDefaults.standard.bool(forKey: keepRunningKey) ? .on : .off
         lowBox.state = lowRangeOn ? .on : .off
     }
 
-    @objc func modeButton(_ sender: NSButton) {
-        if let verb = sender.identifier?.rawValue { app?.writeCmd(verb) }
-    }
+    // MARK: 动作
 
-    @objc func toggleLogin() { AppDelegate.setLaunchAtLogin(loginBox.state == .on) }
+    @objc func modeClicked(_ s: NSSegmentedControl) { app?.pickMode(s.selectedSegment) }
+    @objc func profileClicked(_ s: NSSegmentedControl) {
+        guard s.selectedSegment >= 0 else { return }
+        app?.pickProfile(profileCodes[s.selectedSegment])
+    }
+    @objc func maxClicked() { app?.cmdMax() }
+
+    @objc func toggleLogin() { AppDelegate.setLaunchAtLogin(loginSw.state == .on) }
 
     @objc func toggleLowRange() {
         app?.writeCmd(lowBox.state == .on ? "lowrange on" : "lowrange off")
     }
 
     @objc func toggleIcon() {
-        UserDefaults.standard.set(iconBox.state == .on, forKey: "showMenuIcon")
+        UserDefaults.standard.set(iconSw.state == .on, forKey: "showMenuIcon")
         app?.applyMenuIconVisibility()
     }
 
     @objc func togglePower() {
-        UserDefaults.standard.set(powerBox.state == .on, forKey: "showPowerInBar")
-        app?.lastTitle = ""      // 强制下轮重绘
+        UserDefaults.standard.set(powerSw.state == .on, forKey: "showPowerInBar")
+        app?.lastBar = nil      // 强制下轮重绘
         app?.refresh()
     }
 
-    @objc func panelPickProfile(_ sender: NSMenuItem) {
-        if let code = sender.representedObject as? String { app?.writeCmd("profile \(code)") }
+    @objc func toggleKeep() {
+        UserDefaults.standard.set(keepSw.state == .on, forKey: keepRunningKey)
+        app?.updateQuitTitles()
     }
 
     @objc func pickUnit(_ sender: NSSegmentedControl) {
         UserDefaults.standard.set(["auto", "c", "f"][sender.selectedSegment], forKey: tempUnitKey)
-        app?.lastTitle = ""            // 强制刷新菜单栏文本
+        app?.lastBar = nil            // 强制刷新菜单栏文本
         app?.refresh()
         refresh()
         chart.forceRedraw()
+        app?.menu?.chart.forceRedraw()
     }
 
     @objc func pickLangPopup(_ sender: NSPopUpButton) {
@@ -1010,34 +1976,48 @@ final class PanelController: NSObject, NSWindowDelegate {
         NSWorkspace.shared.open(URL(string: websiteURL)!)
     }
 
+    // MARK: 刷新
+
     func refresh() {
-        guard let data = FileManager.default.contents(atPath: statusPath),
-              let obj = try? JSONSerialization.jsonObject(with: data),
-              let j = obj as? [String: Any] else {
-            tempBig.stringValue = "--"
-            subLine.stringValue = T("svcDown")
-            return
-        }
-        let tempOpt  = (j["temp"]  as? NSNumber)?.doubleValue
-        let powerOpt = (j["power"] as? NSNumber)?.doubleValue
-        let rpm   = (j["rpm"]   as? NSNumber)?.doubleValue ?? 0
-        let act   = (j["act"]   as? NSNumber)?.doubleValue ?? rpm
-        let mode  = j["mode"] as? String ?? "?"
-        tempBig.setStringIfChanged(tempOpt.map { tFmt($0) } ?? T("noData"))
-        let profNow = j["profile"] as? String ?? "balanced"
-        let chargeSfx = (j["chargeW"] as? NSNumber).map { String(format: " ⚡%.0f W", $0.doubleValue) } ?? ""
-        subLine.setStringIfChanged((powerOpt.map { String(format: "%.1f W", $0) + chargeSfx + " · " } ?? "")
-            + modeName(mode, rpm: rpm, profile: profNow)
-            + ((j["err"] as? String).map { "  ⚠️ " + errText($0) } ?? ""))
-        for item in smartPop.itemArray.dropFirst() {
-            item.state = ((item.representedObject as? String) == profNow) ? .on : .off
-        }
+        let st = readStatus()
+        update(st, alerts: app?.computeAlerts(st) ?? [])
+    }
+
+    private var lastTempKey = ""
+
+    func update(_ st: FanStatus?, alerts: [UIAlert]) {
+        let live = st.map { !$0.stale } ?? false
+        let tk = "\(live ? st?.temp ?? -1 : -1)|\(tUnit())"
+        if tk != lastTempKey { lastTempKey = tk; tempBig.attributedStringValue = tempAttr(live ? st?.temp : nil, big: 44, small: 20) }
+        let (c, t, short) = statusPill(st)
+        pill.set(c, t, short: short)
+        fanStat.setText(live ? (st?.act.map { "\(Int($0)) RPM" } ?? T("noData")) : T("noData"))
+        powerStat.setPower(live ? st?.power : nil, charge: live ? st?.chargeW : nil)
+        targetStat.setText(st?.target.map { tFmt($0, 0) } ?? T("noData"))
+
+        var changed = false
+        for (i, b) in banners.enumerated() where b.configure(i < alerts.count ? alerts[i] : nil) { changed = true }
+
+        let ok = st?.controllable ?? false
+        let shown = app?.shownMode(st) ?? modeSegIndex(st)
+        modeSeg.isEnabled = ok
+        if modeSeg.selectedSegment != shown { modeSeg.selectedSegment = shown }
+        profileSeg.isEnabled = ok && shown == 0
+        let pi = profileCodes.firstIndex(of: app?.shownProfile(st) ?? st?.profile ?? "balanced") ?? 1
+        if profileSeg.selectedSegment != pi { profileSeg.selectedSegment = pi }
+        maxBtn.isEnabled = ok
         if !speed.dragging {
-            speed.actual = act > 0 ? act : fanMin
-            speed.setpoint = (mode == "custom") ? rpm : nil
+            speed.actual = st?.stale == false ? st?.act : nil
+            speed.setpoint = (st?.mode == "custom") ? st?.rpm : nil
+            speed.isEnabled = ok
             speed.needsDisplay = true
-            speedLabel.setStringIfChanged((j["act"] as? NSNumber).map { "\($0.intValue) RPM" } ?? T("noData"))
+            speedValue.setStringIfChanged(speedText(st))
         }
+        lowBox.isEnabled = st != nil
+        if st != nil { lowBox.state = lowRangeOn ? .on : .off }
+        let svc = st.map { $0.ver.map { "v" + $0 } ?? T("verLegacy") } ?? T("noData")
+        footerVer.setStringIfChanged("Fanctl v\(appVersion) · \(T("svcLabel")) \(svc)")
+        if changed { fitWindow() }
     }
 }
 
@@ -1173,11 +2153,7 @@ final class UpdateProgressController: NSObject, URLSessionDownloadDelegate {
             self.label.stringValue = T("updRestart")
             self.session?.finishTasksAndInvalidate()
             self.session = nil
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/bin/sh")
-            p.arguments = ["-c", "sleep 1; open -n '\(Bundle.main.bundlePath)'"]
-            try? p.run()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { NSApp.terminate(nil) }
+            AppDelegate.relaunch(terminateAfter: 0.8)   // 自更新重启不算退出，不交还风扇
         }
     }
 
@@ -1226,15 +2202,21 @@ final class DonateController: NSObject {
         var y: CGFloat = 20
         let root = FlippedView(frame: NSRect(x: 0, y: 0, width: width, height: 10))
 
-        let title = NSTextField(labelWithString: "❤️  " + T("donate").replacingOccurrences(of: "…", with: ""))
+        let heart = NSImageView(frame: NSRect(x: 24, y: y + 2, width: 20, height: 20))
+        heart.image = sfSymbol("heart.fill", size: 16, weight: .medium, color: .systemPink)
+        root.addSubview(heart)
+        let title = NSTextField(labelWithString: T("donate").replacingOccurrences(of: "…", with: ""))
         title.font = .systemFont(ofSize: 17, weight: .semibold)
-        title.frame = NSRect(x: 24, y: y, width: width - 48, height: 24); y += 30
+        title.frame = NSRect(x: 50, y: y, width: width - 74, height: 24); y += 30
         root.addSubview(title)
 
         let intro = NSTextField(wrappingLabelWithString: T("donateIntro"))
         intro.font = .systemFont(ofSize: 12)
         intro.textColor = .secondaryLabelColor
-        intro.frame = NSRect(x: 24, y: y, width: width - 48, height: 34); y += 44
+        intro.preferredMaxLayoutWidth = width - 48
+        // 高度按文字实际行数算：固定 34pt 在长语言下会截掉第三行
+        let introH = ceil(intro.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: width - 48, height: 400)).height ?? 34)
+        intro.frame = NSRect(x: 24, y: y, width: width - 48, height: introH); y += introH + 10
         root.addSubview(intro)
 
         if !qrs.isEmpty {
@@ -1320,13 +2302,48 @@ final class DonateController: NSObject {
 
 // MARK: - 应用主体
 
+/// 菜单栏按钮内容（只在变化时重绘）
+enum BarContent: Equatable { case stale, battery, temp(Int), tempPower(Int, Int) }
+
+func barContent(_ st: FanStatus?) -> BarContent {
+    guard let st, !st.stale else { return .stale }           // 服务没在写状态：–°
+    if st.mode == "battery" { return .battery }              // 电池模式 temp 为 null：图标而非 –°
+    guard let t = st.temp else { return .stale }
+    let ti = Int(tDisp(t).rounded())
+    if AppDelegate.showPowerInBar(), let p = st.power, p > 0 { return .tempPower(ti, Int(p.rounded())) }
+    return .temp(ti)
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
-    var item: NSStatusItem!
-    lazy var panel = PanelController(app: self)
+    var item: NSStatusItem?
+    var menu: MenuContent?
+    private var panelCtl: PanelController?
+    var panel: PanelController {
+        if let p = panelCtl { return p }
+        let p = PanelController(app: self)
+        panelCtl = p
+        return p
+    }
     var slowTimer: Timer?
     var fastTimer: Timer?
     var fastTicks = 0
-    var lastTitle = ""
+    var lastBar: BarContent?
+    var menuOpen = false
+    var lastStatus: FanStatus?
+    /// 最近一次写命令是否失败（目录不存在/无权限）；成功写入或重装成功后清除
+    var cmdFailed = false
+    var versionPrompted = false
+    /// 本地乐观状态：点击后立刻显示新选中态，守护进程 3s 一拍才消费命令，期间不让旧状态把选中态"弹回去"
+    var pendingMode: (idx: Int, until: Date)?
+    var pendingProfile: (code: String, until: Date)?
+    /// 语言切换/自更新重启、单实例退让、卸载、快照：这些退出都不是"用户退出"，不发 appquit
+    static var suppressAppQuit = false
+
+    var bannerItems: [NSMenuItem] = []
+    var maxItem: NSMenuItem?
+    var updItem: NSMenuItem?
+    var quitItem: NSMenuItem?
+    var mainQuitItem: NSMenuItem?
 
     static var agentPlistPath: String {
         NSHomeDirectory() + "/Library/LaunchAgents/io.fanctl.menubar.plist"
@@ -1355,108 +2372,63 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    let tempRow  = NSMenuItem(title: "\(T("cpuTemp"))　--", action: nil, keyEquivalent: "")
-    let powerRow = NSMenuItem(title: "\(T("sysPower"))　--", action: nil, keyEquivalent: "")
-    let modeRow  = NSMenuItem(title: "\(T("runMode"))　--", action: nil, keyEquivalent: "")
-    var smartItem: NSMenuItem!
-    var pauseItem: NSMenuItem!
-    var fullItem: NSMenuItem!
-    var profileItems: [String: NSMenuItem] = [:]
-    var updItem: NSMenuItem!
-    var speedLabel: NSTextField!
-    let speedControl = SpeedControlView(frame: NSRect(x: 14, y: 2, width: 292, height: 24))
-    let chart = ChartView(frame: NSRect(x: 0, y: 0, width: 320, height: 186))
+    /// 自重启（语言切换、自更新）：不算用户退出，不发 appquit；新实例带 --relaunched 等旧实例退干净
+    static func relaunch(terminateAfter delay: Double = 0) {
+        suppressAppQuit = true
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        p.arguments = ["-c", "sleep 1; open -n '\(Bundle.main.bundlePath)' --args --relaunched"]
+        try? p.run()
+        if delay > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { NSApp.terminate(nil) }
+        } else {
+            NSApp.terminate(nil)
+        }
+    }
+
+    private func otherInstances() -> [NSRunningApplication] {
+        let myID = Bundle.main.bundleIdentifier ?? "io.fanctl.menubar"
+        return NSWorkspace.shared.runningApplications.filter {
+            $0.bundleIdentifier == myID
+                && $0.processIdentifier != ProcessInfo.processInfo.processIdentifier && !$0.isTerminated
+        }
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // 单实例守卫：已有同 bundle id 实例在跑则直接退出（防手动启动/LaunchAgent 双开）
-        let peers = NSWorkspace.shared.runningApplications.filter {
-            $0.bundleIdentifier == "io.fanctl.menubar" && $0.processIdentifier != ProcessInfo.processInfo.processIdentifier
-        }
-        if !peers.isEmpty {
+        if let dir = snapshotDir {
+            // 快照模式：不建状态栏、不发命令、不弹安装/更新提示
+            AppDelegate.suppressAppQuit = true
+            Snapshot.run(app: self, dir: dir)
             NSApp.terminate(nil)
             return
         }
-        item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        item.button?.title = "…°"
-        let menu = NSMenu()
-        menu.delegate = self
+        // 自重启时旧实例可能还没退完：最多等 6 秒，否则会被下面的单实例守卫误杀
+        if CommandLine.arguments.contains("--relaunched") {
+            let deadline = Date().addingTimeInterval(6)
+            while !otherInstances().isEmpty && Date() < deadline {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+            }
+        }
+        // 单实例守卫：已有同 bundle id 实例在跑则直接退出（防手动启动/LaunchAgent 双开）。
+        // 这次退出不能发 appquit，否则会把正在运行那个实例的风扇控制交还系统。
+        if !otherInstances().isEmpty {
+            AppDelegate.suppressAppQuit = true
+            NSApp.terminate(nil)
+            return
+        }
+        // 启动即告知服务：若上次是"退出应用"导致的暂停，恢复智能调速（用户手动暂停的不恢复）
+        writeCmd("applaunch", refreshAfter: false)
 
-        for row in [tempRow, powerRow, modeRow] {
-            row.isEnabled = false
-            menu.addItem(row)
-        }
-        menu.addItem(.separator())
-
-        let chartItem = NSMenuItem()
-        chartItem.view = chart
-        menu.addItem(chartItem)
-        menu.addItem(.separator())
-
-        let speedItem = NSMenuItem()
-        let box = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 48))
-        speedLabel = NSTextField(labelWithString: T("rpm"))
-        speedLabel.font = .menuFont(ofSize: 13)
-        speedLabel.frame = NSRect(x: 14, y: 27, width: 292, height: 18)
-        speedControl.onDrag = { [weak self] rpm in
-            self?.speedLabel.stringValue = "\(T("manual"))　\(rpm) RPM（\(T("releaseApply"))）"
-        }
-        speedControl.onPick = { [weak self] rpm in
-            self?.writeCmd("set \(rpm)")
-            self?.speedLabel.stringValue = "\(T("manual"))　\(rpm) RPM"
-        }
-        box.addSubview(speedLabel)
-        box.addSubview(speedControl)
-        speedItem.view = box
-        menu.addItem(speedItem)
-        menu.addItem(.separator())
-
-        smartItem = NSMenuItem(title: T("smart"), action: nil, keyEquivalent: "")
-        let profMenu = NSMenu()
-        for (code, key) in [("quiet", "pQuiet"), ("balanced", "pBalanced"), ("cool", "pCool")] {
-            let m = NSMenuItem(title: T(key), action: #selector(pickProfile(_:)), keyEquivalent: "")
-            m.target = self
-            m.representedObject = code
-            profMenu.addItem(m)
-            profileItems[code] = m
-        }
-        smartItem.submenu = profMenu
-        fullItem  = makeItem(T("maxSpeed"), #selector(cmdMax))
-        pauseItem = makeItem(T("restoreSys"), #selector(cmdPause))
-        menu.addItem(smartItem)
-        menu.addItem(fullItem)
-        menu.addItem(pauseItem)
-        menu.addItem(.separator())
-        menu.addItem(makeItem(T("panel"), #selector(openPanel)))
-        menu.addItem(.separator())
-        let langItem = NSMenuItem(title: "🌐 " + T("language"), action: nil, keyEquivalent: "")
-        let langMenu = NSMenu()
-        let current = UserDefaults.standard.string(forKey: langOverrideKey)
-        for (code, name) in langChoices {
-            let m = NSMenuItem(title: code == nil ? T("langSystem") : name,
-                               action: #selector(pickLang(_:)), keyEquivalent: "")
-            m.target = self
-            m.representedObject = code as Any?
-            m.state = (code == current) ? .on : .off
-            langMenu.addItem(m)
-            if code == nil { langMenu.addItem(.separator()) }
-        }
-        langItem.submenu = langMenu
-        menu.addItem(langItem)
-        let svcItem = makeItem("⚙️ " + T("installSvc"), #selector(installService))
-        menu.addItem(svcItem)
-        updItem = makeItem("🔄 " + T("checkUpdate"), #selector(menuCheckUpdate))
-        menu.addItem(updItem)
-        let fbItem = makeItem("✉️ " + T("feedback"), #selector(openFeedback))
-        menu.addItem(fbItem)
-        menu.addItem(makeItem("❤️ " + T("donate"), #selector(openDonate)))
-        menu.addItem(makeItem("🗑️ " + T("uninstall"), #selector(uninstallApp)))
-        menu.addItem(.separator())
-        menu.addItem(makeItem(T("quit"), #selector(quit)))
-        item.menu = menu
+        let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusItem.button?.title = "…°"
+        item = statusItem
+        statusItem.menu = buildMenu()
 
         refresh()
+        scheduleCommandRefresh()
         slowTimer = Timer(timeInterval: 15, repeats: true) { [weak self] _ in
-            self?.refresh()          // 只更新菜单栏文本；内容不变时 setBarText 会跳过重绘
+            self?.refresh()          // 只更新菜单栏文本；内容不变时 applyBar 会跳过重绘
+            self?.maybePromptVersion()
         }
         RunLoop.main.add(slowTimer!, forMode: .common)
 
@@ -1464,12 +2436,109 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         applyMenuIconVisibility()
         if !FileManager.default.fileExists(atPath: daemonPlist) {
             promptInstall(firstRun: true)
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.maybePromptVersion() }
         }
         // 每日一次静默自动检查
         let last = UserDefaults.standard.double(forKey: "lastUpdateCheck")
         if Date().timeIntervalSince1970 - last > 86400 {
             checkUpdates(interactive: false)
         }
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        // 覆盖所有用户退出路径（菜单退出、⌘Q、Dock 退出、注销）；同步写入后再退
+        if !AppDelegate.suppressAppQuit && snapshotDir == nil
+            && !UserDefaults.standard.bool(forKey: keepRunningKey) {
+            writeCmd("appquit", refreshAfter: false)
+        }
+        return .terminateNow
+    }
+
+    // MARK: 菜单
+
+    private func viewItem(_ v: NSView) -> NSMenuItem {
+        let i = NSMenuItem()
+        i.view = v
+        return i
+    }
+
+    func makeItem(_ title: String, _ sel: Selector, symbol: String? = nil) -> NSMenuItem {
+        let m = NSMenuItem(title: title, action: sel, keyEquivalent: "")
+        m.target = self
+        if let symbol { m.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) }
+        return m
+    }
+
+    func buildMenu() -> NSMenu {
+        let m = MenuContent(app: self)
+        menu = m
+        let nsMenu = NSMenu()
+        nsMenu.delegate = self
+        nsMenu.autoenablesItems = false
+
+        nsMenu.addItem(viewItem(m.headerHost))
+        bannerItems = m.bannerHosts.map { host in
+            let it = viewItem(host)
+            it.isHidden = true
+            nsMenu.addItem(it)
+            return it
+        }
+        nsMenu.addItem(.separator())
+        nsMenu.addItem(viewItem(m.chartHost))
+        nsMenu.addItem(viewItem(m.speedHost))
+        nsMenu.addItem(.separator())
+        nsMenu.addItem(viewItem(m.modeHost))
+        let mx = makeItem(T("maxSpeed"), #selector(cmdMax), symbol: "wind")
+        maxItem = mx
+        nsMenu.addItem(mx)
+        nsMenu.addItem(.separator())
+        nsMenu.addItem(makeItem(T("panel"), #selector(openPanel), symbol: "slider.horizontal.3"))
+
+        let more = NSMenuItem(title: T("more"), action: nil, keyEquivalent: "")
+        more.image = NSImage(systemSymbolName: "ellipsis.circle", accessibilityDescription: nil)
+        let moreMenu = NSMenu()
+        let langItem = NSMenuItem(title: T("language"), action: nil, keyEquivalent: "")
+        langItem.image = NSImage(systemSymbolName: "globe", accessibilityDescription: nil)
+        let langMenu = NSMenu()
+        let current = UserDefaults.standard.string(forKey: langOverrideKey)
+        for (code, name) in langChoices {
+            let li = NSMenuItem(title: code == nil ? T("langSystem") : name,
+                                action: #selector(pickLang(_:)), keyEquivalent: "")
+            li.target = self
+            li.representedObject = code as Any?
+            li.state = (code == current) ? .on : .off
+            langMenu.addItem(li)
+            if code == nil { langMenu.addItem(.separator()) }
+        }
+        langItem.submenu = langMenu
+        moreMenu.addItem(langItem)
+        moreMenu.addItem(.separator())
+        moreMenu.addItem(makeItem(T("installSvc"), #selector(installService), symbol: "wrench.and.screwdriver"))
+        let upd = makeItem(T("checkUpdate"), #selector(menuCheckUpdate), symbol: "arrow.triangle.2.circlepath")
+        updItem = upd
+        moreMenu.addItem(upd)
+        moreMenu.addItem(makeItem(T("feedback"), #selector(openFeedback), symbol: "envelope"))
+        moreMenu.addItem(makeItem(T("donate"), #selector(openDonate), symbol: "heart"))
+        moreMenu.addItem(.separator())
+        moreMenu.addItem(makeItem(T("uninstall"), #selector(uninstallApp), symbol: "trash"))
+        more.submenu = moreMenu
+        nsMenu.addItem(more)
+
+        nsMenu.addItem(.separator())
+        let q = makeItem(quitTitle(), #selector(quit), symbol: "power")
+        quitItem = q
+        nsMenu.addItem(q)
+        return nsMenu
+    }
+
+    func quitTitle() -> String {
+        T(UserDefaults.standard.bool(forKey: keepRunningKey) ? "quitKeep" : "quitHandBack")
+    }
+
+    func updateQuitTitles() {
+        quitItem?.setTitleIfChanged(quitTitle())
+        mainQuitItem?.setTitleIfChanged(quitTitle())
     }
 
     /// 顶栏左侧应用主菜单（程序坞模式/面板聚焦时可见）：版本 + 检查更新 + 退出
@@ -1489,10 +2558,258 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         don.target = self
         appMenu.addItem(don)
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: T("quit"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        // ⌘Q 走 NSApplication.terminate → applicationShouldTerminate，同样会按设置发 appquit
+        mainQuitItem = appMenu.addItem(withTitle: quitTitle(), action: #selector(NSApplication.terminate(_:)),
+                                       keyEquivalent: "q")
         appItem.submenu = appMenu
         NSApp.mainMenu = main
     }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        guard menu === item?.menu else { return }     // 子菜单不参与
+        menuOpen = true
+        updateQuitTitles()
+        fastTimer?.invalidate()                      // 关键：旧定时器必须先销毁
+        fastTimer = nil
+        refresh()
+        self.menu?.chart.reload(force: true)   // 此刻菜单窗口尚未可见，必须绕过可见性守卫
+        fastTicks = 0
+        fastTimer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
+            guard let self, self.menu?.chart.window?.isVisible == true else { return }
+            self.refresh()
+            self.fastTicks += 1
+            if self.fastTicks % 3 == 0 { self.menu?.chart.reload() }
+        }
+        RunLoop.main.add(fastTimer!, forMode: .common)
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        guard menu === item?.menu else { return }
+        menuOpen = false
+        fastTimer?.invalidate()
+        fastTimer = nil
+    }
+
+    // MARK: 刷新
+
+    func cmdChannelOK() -> Bool {
+        var isDir: ObjCBool = false
+        return FileManager.default.fileExists(atPath: cmdDir, isDirectory: &isDir) && isDir.boolValue
+            && access(cmdDir, W_OK | X_OK) == 0
+    }
+
+    /// 警示横幅（按优先级）：服务未运行 / 数据过期 / 命令投递失败 / 版本不匹配 / 服务报错
+    func computeAlerts(_ st: FanStatus?) -> [UIAlert] {
+        guard let st else {
+            return [UIAlert(id: "down", text: T("svcDown"), actionTitle: T("installBtn"), action: .install)]
+        }
+        var out: [UIAlert] = []
+        if st.stale {
+            out.append(UIAlert(id: "stale", text: T("bannerStale"), actionTitle: T("fix"), action: .install))
+        }
+        if cmdFailed || !cmdChannelOK() {
+            out.append(UIAlert(id: "cmd", text: T("bannerCmdFail"), actionTitle: T("fix"), action: .install))
+        }
+        if appVersion != "dev" {
+            if let v = st.ver, Updater.isNewer(v, than: appVersion) {
+                out.append(UIAlert(id: "vernew", text: String(format: T("bannerVerNewer"), "v" + v, "v" + appVersion),
+                                   actionTitle: T("checkUpdateShort"), action: .updateApp))
+            } else if st.ver == nil || Updater.isNewer(appVersion, than: st.ver!) {
+                out.append(UIAlert(id: "ver", text: String(format: T("bannerVerOld"),
+                                                           st.ver.map { "v" + $0 } ?? T("verLegacy"), "v" + appVersion),
+                                   actionTitle: T("updateBtn"), action: .updateService))
+            }
+        }
+        if !st.stale, let e = st.err {
+            out.append(UIAlert(id: "err", text: errText(e), actionTitle: nil, action: .none))
+        }
+        return out
+    }
+
+    func shownMode(_ st: FanStatus?) -> Int {
+        let real = modeSegIndex(st)
+        if let p = pendingMode, p.until > Date(), p.idx != real { return p.idx }
+        pendingMode = nil
+        return real
+    }
+
+    func shownProfile(_ st: FanStatus?) -> String {
+        let real = st?.profile ?? "balanced"
+        if let p = pendingProfile, p.until > Date(), p.code != real { return p.code }
+        pendingProfile = nil
+        return real
+    }
+
+    func refresh() {
+        let st = readStatus()
+        lastStatus = st
+        applyBar(barContent(st))
+        guard let m = menu else { return }
+        let alerts = computeAlerts(st)
+        let changed = m.update(st, alerts: alerts, shownMode: shownMode(st), shownProfile: shownProfile(st))
+        for (i, it) in bannerItems.enumerated() {
+            let hide = m.bannerViews[i].isHidden
+            if it.isHidden != hide { it.isHidden = hide }
+            if changed { it.menu?.itemChanged(it) }
+        }
+        let ok = st?.controllable ?? false
+        if let mx = maxItem {
+            if mx.isEnabled != ok { mx.isEnabled = ok }
+            let on: NSControl.StateValue = (st?.mode == "custom" && (st?.rpm ?? 0) >= fanMax - 50) ? .on : .off
+            if mx.state != on { mx.state = on }
+        }
+    }
+
+    /// 菜单 + 可见面板一起刷新
+    func refreshAll() {
+        refresh()
+        if let p = panelCtl, p.window.isVisible { p.refresh() }
+    }
+
+    func scheduleCommandRefresh() {
+        for d in [0.6, 3.5] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + d) { [weak self] in
+                guard let self else { return }
+                self.refreshAll()
+                self.menu?.chart.reload()
+                if let p = self.panelCtl, p.window.isVisible { p.chart.reload() }
+            }
+        }
+    }
+
+    static func showPowerInBar() -> Bool {
+        UserDefaults.standard.object(forKey: "showPowerInBar") == nil
+            ? true : UserDefaults.standard.bool(forKey: "showPowerInBar")
+    }
+
+    func applyBar(_ c: BarContent) {
+        guard let btn = item?.button, c != lastBar else { return }
+        lastBar = c
+        AppDelegate.renderBar(c, into: btn)
+    }
+
+    static func renderBar(_ c: BarContent, into btn: NSButton) {
+        switch c {
+        case .battery:
+            btn.attributedTitle = NSAttributedString()
+            btn.title = ""
+            let img = NSImage(systemSymbolName: "battery.75", accessibilityDescription: T("batteryMode"))
+            img?.isTemplate = true
+            btn.image = img
+            btn.imagePosition = .imageOnly
+            return
+        default:
+            btn.image = nil
+            btn.imagePosition = .noImage
+        }
+        switch c {
+        case .stale:
+            btn.attributedTitle = NSAttributedString()
+            btn.title = "–°"
+        case .temp(let t):
+            btn.attributedTitle = NSAttributedString()
+            btn.title = "\(t)°"
+        case .tempPower(let t, let p):
+            // 主次字号：温度 11pt 半粗为主，功耗 8pt 为辅
+            let pTop = NSMutableParagraphStyle()
+            pTop.maximumLineHeight = 12; pTop.minimumLineHeight = 12; pTop.alignment = .center
+            let pBot = NSMutableParagraphStyle()
+            pBot.maximumLineHeight = 9; pBot.minimumLineHeight = 9; pBot.alignment = .center
+            let attr = NSMutableAttributedString()
+            attr.append(NSAttributedString(
+                string: "\(t)°\n",
+                attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold),
+                             .paragraphStyle: pTop, .baselineOffset: -3]))
+            attr.append(NSAttributedString(
+                string: "\(p)W",
+                attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 8, weight: .medium),
+                             .paragraphStyle: pBot, .baselineOffset: -3]))
+            btn.title = ""
+            btn.attributedTitle = attr
+        case .battery:
+            break
+        }
+    }
+
+    // MARK: 命令
+
+    /// 写命令文件。失败（目录不存在/无权限）时不再静默：置 cmdFailed，菜单/面板立即出警示横幅。
+    @discardableResult
+    func writeCmd(_ verb: String, refreshAfter: Bool = true) -> Bool {
+        var ok = true
+        do {
+            try verb.write(toFile: cmdPath, atomically: true, encoding: .utf8)
+        } catch {
+            ok = false
+            NSLog("fanctl: command '%@' not delivered: %@", verb, error.localizedDescription)
+        }
+        cmdFailed = !ok
+        if refreshAfter {
+            refreshAll()                 // 横幅立即出现/消失
+            if ok { scheduleCommandRefresh() }
+        }
+        return ok
+    }
+
+    /// 模式分段：0 智能（resume）/ 1 手动（以当前实际转速 set）/ 2 系统（pause）
+    func pickMode(_ idx: Int) {
+        guard let st = readStatus() ?? lastStatus, st.controllable else { refreshAll(); return }
+        var verb: String?
+        switch idx {
+        case 0: if modeSegIndex(st) != 0 { verb = "resume" }
+        case 1: if st.mode != "custom" { verb = "set \(Int(max(st.act ?? 0, fanMin)))" }
+        case 2: if st.mode != "paused" || st.pausedBy == "quit" { verb = "pause" }   // quit 暂停 → 记为用户暂停
+        default: break
+        }
+        guard let v = verb else { refreshAll(); return }
+        pendingMode = (idx, Date().addingTimeInterval(5))
+        if !writeCmd(v) { pendingMode = nil; refreshAll() }
+    }
+
+    func pickProfile(_ code: String) {
+        pendingProfile = (code, Date().addingTimeInterval(5))
+        pendingMode = (0, Date().addingTimeInterval(5))       // 选性格即进入智能调速
+        if !writeCmd("profile \(code)") { pendingProfile = nil; pendingMode = nil; refreshAll() }
+    }
+
+    func pickSpeed(_ rpm: Int) {
+        pendingMode = (1, Date().addingTimeInterval(5))
+        if !writeCmd("set \(rpm)") { pendingMode = nil; refreshAll() }
+    }
+
+    @objc func cmdMax() {
+        pendingMode = (1, Date().addingTimeInterval(5))
+        if !writeCmd("max") { pendingMode = nil; refreshAll() }
+    }
+    @objc func quit() { NSApp.terminate(nil) }    // → applicationShouldTerminate
+
+    /// 横幅点击：先收起菜单，再走对应流程（授权框/模态框不能在菜单追踪期间弹）
+    func performAlert(_ a: AlertAction) {
+        item?.menu?.cancelTracking()
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            switch a {
+            case .install:       self.installService()
+            case .updateService: self.promptInstall(firstRun: false)
+            case .updateApp:     self.checkUpdates(interactive: true)
+            case .none:          break
+            }
+        }
+    }
+
+    /// 服务版本旧/缺失：每次启动最多主动弹一次模态，其余时间只显示横幅
+    func maybePromptVersion() {
+        guard !versionPrompted, !menuOpen, snapshotDir == nil, appVersion != "dev",
+              NSApp.modalWindow == nil, UpdateProgressController.active == nil,
+              FileManager.default.fileExists(atPath: daemonPlist),
+              let st = lastStatus, !st.stale else { return }
+        let old = st.ver.map { Updater.isNewer(appVersion, than: $0) } ?? true
+        guard old else { return }
+        versionPrompted = true
+        promptInstall(firstRun: false)
+    }
+
+    // MARK: 其它菜单动作
 
     @objc func menuCheckUpdate() { checkUpdates(interactive: true) }
 
@@ -1507,6 +2824,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if Updater.isNewer(tag, than: appVersion) {
                 self.updItem?.title = String(format: T("updateAvail"), tag)
                 guard interactive else { return }      // 静默检查只改菜单标题，不抢焦点弹框
+                NSApp.activate(ignoringOtherApps: true)
                 let a = NSAlert()
                 a.messageText = "\(T("newVer"))：v\(tag)"
                 a.informativeText = "Fanctl v\(appVersion) → v\(tag)"
@@ -1522,6 +2840,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func simpleAlert(_ msg: String) {
+        NSApp.activate(ignoringOtherApps: true)      // 菜单栏应用不激活时弹框会落在其它窗口后面
         let a = NSAlert()
         a.messageText = "Fanctl"
         a.informativeText = msg
@@ -1529,10 +2848,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func openPanel() { panel.show() }
-
-    @objc func pickProfile(_ sender: NSMenuItem) {
-        if let code = sender.representedObject as? String { writeCmd("profile \(code)") }
-    }
 
     @objc func pickLang(_ sender: NSMenuItem) {
         applyLanguage(sender.representedObject as? String)
@@ -1545,12 +2860,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             UserDefaults.standard.removeObject(forKey: langOverrideKey)
         }
         UserDefaults.standard.synchronize()
-        // 界面语言在启动时固化，切换后自动重启应用生效
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/bin/sh")
-        p.arguments = ["-c", "sleep 1; open -n '\(Bundle.main.bundlePath)'"]
-        try? p.run()
-        NSApp.terminate(nil)
+        // 界面语言在启动时固化，切换后自动重启应用生效（不算退出，不交还风扇）
+        AppDelegate.relaunch()
     }
 
     @objc func openDonate() {
@@ -1559,6 +2870,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func uninstallApp() {
+        NSApp.activate(ignoringOtherApps: true)
         let a = NSAlert()
         a.messageText = T("uninstall")
         a.informativeText = T("uninstallMsg")
@@ -1569,7 +2881,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let script = "do shell script \"/bin/bash '\(uninstallTool)'\" with administrator privileges"
         var err: NSDictionary?
         NSAppleScript(source: script)?.executeAndReturnError(&err)
-        if err == nil { NSApp.terminate(nil) }
+        if err == nil {
+            AppDelegate.suppressAppQuit = true       // 服务已卸载，无需也无法再发 appquit
+            NSApp.terminate(nil)
+        }
         else if (err?["NSAppleScriptErrorNumber"] as? Int) != -128 { simpleAlert(T("updFailed")) }
     }
 
@@ -1579,7 +2894,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applyMenuIconVisibility() {
         let show = AppDelegate.menuIconShown()
-        item.isVisible = show
+        item?.isVisible = show
         NSApp.setActivationPolicy(show ? .accessory : .regular)
         if !show { panel.show() }
     }
@@ -1590,9 +2905,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func promptInstall(firstRun: Bool) {
+        NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.messageText = firstRun ? T("installTitle") : T("updateTitle")
-        alert.informativeText = T("installMsg")
+        var info = T("installMsg")
+        if !firstRun, let st = lastStatus {
+            info += "\n\n\(T("svcLabel")): \(st.ver.map { "v" + $0 } ?? T("verLegacy")) → v\(appVersion)"
+        }
+        alert.informativeText = info
         alert.addButton(withTitle: firstRun ? T("installBtn") : T("updateBtn"))
         alert.addButton(withTitle: T("laterBtn"))
         guard alert.runModal() == .alertFirstButtonReturn,
@@ -1609,158 +2929,169 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             fail.informativeText = T("failMsg")
             fail.runModal()
         } else {
+            cmdFailed = false                 // 重装会重建 cmd 目录权限
+            refreshAll()
+            scheduleCommandRefresh()
             simpleAlert(T("installDone"))
         }
     }
 
     @objc func installService() { promptInstall(firstRun: !FileManager.default.fileExists(atPath: daemonPlist)) }
+}
 
-    func menuWillOpen(_ menu: NSMenu) {
-        guard menu === item.menu else { return }     // 子菜单不参与
-        fastTimer?.invalidate()                      // 关键：旧定时器必须先销毁
-        fastTimer = nil
-        refresh()
-        chart.reload(force: true)   // 此刻菜单窗口尚未可见，必须绕过可见性守卫
-        fastTicks = 0
-        fastTimer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
-            guard let self, self.chart.window?.isVisible == true else { return }
-            self.refresh()
-            self.fastTicks += 1
-            if self.fastTicks % 3 == 0 { self.chart.reload() }
-        }
-        RunLoop.main.add(fastTimer!, forMode: .common)
-    }
+// MARK: - 快照（FANCTL_SNAPSHOT）：无需权限地渲染界面，便于自测与截图
 
-    func menuDidClose(_ menu: NSMenu) {
-        guard menu === item.menu else { return }
-        fastTimer?.invalidate()
-        fastTimer = nil
-    }
+enum Snapshot {
+    static func run(app: AppDelegate, dir: String) {
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        for (name, apName) in [("light", NSAppearance.Name.aqua), ("dark", NSAppearance.Name.darkAqua)] {
+            guard let ap = NSAppearance(named: apName) else { continue }
+            NSApp.appearance = ap
+            let st = readStatus()
+            app.lastStatus = st
+            let alerts = app.computeAlerts(st)
 
-    func makeItem(_ title: String, _ sel: Selector) -> NSMenuItem {
-        let m = NSMenuItem(title: title, action: sel, keyEquivalent: "")
-        m.target = self
-        return m
-    }
-
-    func refresh() {
-        guard let data = FileManager.default.contents(atPath: statusPath),
-              let obj = try? JSONSerialization.jsonObject(with: data),
-              let j = obj as? [String: Any] else {
-            setBarText(temp: 0, power: 0, stale: true)
-            modeRow.title = "\(T("runMode"))　\(T("svcDown"))"
-            return
-        }
-        let tempOpt  = (j["temp"]  as? NSNumber)?.doubleValue     // 电池模式为 null
-        let powerOpt = (j["power"] as? NSNumber)?.doubleValue
-        let rpm   = (j["rpm"]   as? NSNumber)?.doubleValue ?? 0
-        let actOpt = (j["act"]  as? NSNumber)?.doubleValue
-        let act   = actOpt ?? 0
-        let ts    = (j["ts"]    as? NSNumber)?.doubleValue ?? 0
-        let mode  = j["mode"] as? String ?? "?"
-        let stale = Date().timeIntervalSince1970 - ts > 90 || tempOpt == nil
-        if let g = (j["ffGain"] as? NSNumber)?.doubleValue, g > 1 { ffGain = g }
-        lowRangeOn = (j["lowRange"] as? NSNumber)?.boolValue ?? lowRangeOn
-        if let sf = (j["spinFloor"] as? NSNumber)?.doubleValue, sf > 0 { spinFloor = sf }
-        if let tm = j["thermal"] as? [String: Any],
-           let k0 = (tm["k0"] as? NSNumber)?.doubleValue,
-           let k1 = (tm["k1"] as? NSNumber)?.doubleValue,
-           let ta = (tm["tamb"] as? NSNumber)?.doubleValue {
-            thermal = ThermalModel(k0: k0, k1: k1, tamb: ta, n: (tm["n"] as? NSNumber)?.intValue ?? 0)
-        } else if j["thermal"] is NSNull { thermal = nil }
-        if let mn = (j["fanMin"] as? NSNumber)?.doubleValue,
-           let mx = (j["fanMax"] as? NSNumber)?.doubleValue, mx > mn {
-            fanMin = mn; fanMax = mx; rpmAxisMax = (mx / 1000).rounded(.up) * 1000
-        }
-        let temp = tempOpt ?? 0, power = powerOpt ?? 0
-
-        setBarText(temp: temp, power: power, stale: stale)
-        tempRow.setTitleIfChanged(T("cpuTemp") + "　" + (tempOpt.map { tFmt($0) } ?? T("noData"))
-            + ((j["ts"] != nil && Date().timeIntervalSince1970 - ts > 90) ? T("stale") : ""))
-        powerRow.setTitleIfChanged(T("sysPower") + "　" + (powerOpt.map { String(format: "%.1f W", $0) } ?? T("noData"))
-            + ((j["chargeW"] as? NSNumber).map { String(format: "  ⚡ %.0f W", $0.doubleValue) } ?? ""))
-        if let e = j["err"] as? String { modeRow.setTitleIfChanged("⚠️ " + errText(e)) }
-        let profNow0 = j["profile"] as? String ?? "balanced"
-        if j["err"] == nil || j["err"] is NSNull {
-            modeRow.setTitleIfChanged("\(T("runMode"))　" + modeName(mode, rpm: rpm, profile: profNow0))
-        }
-
-        smartItem.state = (mode == "manual" || mode == "auto") ? .on : .off
-        pauseItem.state = (mode == "paused") ? .on : .off
-        fullItem.state  = (mode == "custom" && rpm >= fanMax - 50) ? .on : .off
-        let profNow = j["profile"] as? String ?? "balanced"
-        for (code, m) in profileItems { m.state = (code == profNow) ? .on : .off }
-
-        if !speedControl.dragging {
-            speedControl.actual = act > 0 ? act : fanMin
-            speedControl.setpoint = (mode == "custom") ? rpm : nil
-            speedControl.isEnabled = (mode != "battery")
-            speedControl.needsDisplay = true
-            if let a = actOpt, mode == "custom", abs(a - rpm) > 150 {
-                speedLabel.setStringIfChanged("\(T("rpm"))　\(Int(a)) → \(Int(rpm)) RPM")
-            } else {
-                speedLabel.setStringIfChanged("\(T("rpm"))　" + (actOpt.map { "\(Int($0)) RPM" } ?? T("noData")))
+            let p = PanelController(app: app, snapshot: true)
+            p.window.appearance = ap
+            p.syncChecks()
+            p.update(st, alerts: alerts)
+            p.chart.reload(force: true)
+            p.doc.layoutSubtreeIfNeeded()
+            render(p.doc, appearance: ap, to: dir + "/panel-\(name).png")
+            if envValue("FANCTL_SNAPSHOT_WINDOW") != nil {
+                // 校验真实窗口布局（滚动视图 + 透明标题栏让位），不含系统标题栏按钮
+                let pw = PanelController(app: app)
+                pw.window.appearance = ap
+                pw.syncChecks()
+                pw.update(st, alerts: alerts)
+                pw.chart.reload(force: true)
+                pw.fitWindow()
+                if let cv = pw.window.contentView {
+                    cv.layoutSubtreeIfNeeded()
+                    render(cv, appearance: ap, to: dir + "/panel-window-\(name).png")
+                }
             }
+
+            let m = MenuContent(app: app)
+            m.update(st, alerts: alerts, shownMode: modeSegIndex(st), shownProfile: st?.profile ?? "balanced")
+            m.chart.reload(force: true)
+            let preview = menuPreview(m, st: st, app: app)
+            let win = NSWindow(contentRect: preview.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+            win.appearance = ap
+            win.contentView = preview
+            render(preview, appearance: ap, to: dir + "/menu-\(name).png")
         }
+        // 真实 NSMenu 的布局宽度：普通菜单项文字过长会把菜单撑宽到 320 以上，自定义 view 就会对不齐
+        let real = app.buildMenu()
+        let w1 = real.size.width
+        app.quitItem?.title = T("quitKeep")
+        let w2 = real.size.width
+        let line = String(format: "lang=%@ menuWidth(quitHandBack)=%.0f menuWidth(quitKeep)=%.0f limit=%.0f\n",
+                          uiLang, w1, w2, MenuContent.width)
+        try? line.write(toFile: dir + "/menu-width.txt", atomically: true, encoding: .utf8)
+        print(line, terminator: "")
     }
 
-    static func showPowerInBar() -> Bool {
-        UserDefaults.standard.object(forKey: "showPowerInBar") == nil
-            ? true : UserDefaults.standard.bool(forKey: "showPowerInBar")
+    /// 把菜单里的自定义 view 竖着拼起来，普通菜单项用文字行模拟；顶部附菜单栏按钮预览
+    static func menuPreview(_ m: MenuContent, st: FanStatus?, app: AppDelegate) -> NSView {
+        let w = MenuContent.width
+        let root = FlippedView(frame: NSRect(x: 0, y: 0, width: w, height: 10))
+        var y: CGFloat = 0
+
+        let bar = NSButton(title: "", target: nil, action: nil)
+        bar.isBordered = false
+        AppDelegate.renderBar(barContent(st), into: bar)
+        bar.sizeToFit()
+        bar.frame = NSRect(x: w - max(bar.frame.width, 24) - 12, y: 3, width: max(bar.frame.width, 24), height: 22)
+        root.addSubview(bar)
+        let barLabel = NSTextField(labelWithString: "menu bar →")
+        barLabel.font = .systemFont(ofSize: 10)
+        barLabel.textColor = .tertiaryLabelColor
+        barLabel.sizeToFit()
+        barLabel.frame.origin = NSPoint(x: bar.frame.minX - barLabel.frame.width - 6, y: 8)
+        root.addSubview(barLabel)
+        y = 28
+        func sep() {
+            let h = HairlineView(frame: NSRect(x: 12, y: y + 4, width: w - 24, height: 1))
+            root.addSubview(h)
+            y += 9
+        }
+        sep()
+        func host(_ v: MenuHostView) {
+            v.fit()
+            v.frame.origin = NSPoint(x: 0, y: y)
+            root.addSubview(v)
+            y += v.frame.height
+        }
+        func row(_ symbol: String, _ title: String, chevron: Bool = false, enabled: Bool = true) {
+            let r = FlippedView(frame: NSRect(x: 0, y: y, width: w, height: 22))
+            let iv = NSImageView(frame: NSRect(x: 14, y: 3, width: 16, height: 16))
+            iv.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+            iv.contentTintColor = enabled ? .labelColor : .tertiaryLabelColor
+            r.addSubview(iv)
+            let l = NSTextField(labelWithString: title)
+            l.font = .menuFont(ofSize: 13)
+            l.textColor = enabled ? .labelColor : .tertiaryLabelColor
+            l.frame = NSRect(x: 38, y: 3, width: w - 60, height: 17)
+            r.addSubview(l)
+            if chevron {
+                let cv = NSImageView(frame: NSRect(x: w - 24, y: 5, width: 10, height: 12))
+                cv.image = NSImage(systemSymbolName: "chevron.right", accessibilityDescription: nil)
+                cv.contentTintColor = .secondaryLabelColor
+                r.addSubview(cv)
+            }
+            root.addSubview(r)
+            y += 22
+        }
+        host(m.headerHost)
+        for (i, b) in m.bannerViews.enumerated() where !b.isHidden { host(m.bannerHosts[i]) }
+        sep()
+        host(m.chartHost)
+        host(m.speedHost)
+        sep()
+        host(m.modeHost)
+        row("wind", T("maxSpeed"), enabled: st?.controllable ?? false)
+        sep()
+        row("slider.horizontal.3", T("panel"))
+        row("ellipsis.circle", T("more"), chevron: true)
+        sep()
+        row("power", app.quitTitle())
+        y += 6
+        root.setFrameSize(NSSize(width: w, height: y))
+        return root
     }
 
-    func setBarText(temp: Double, power: Double, stale: Bool) {
-        let key: String
-        if stale {
-            key = "stale"
-        } else if AppDelegate.showPowerInBar() && power > 0 {
-            key = "\(Int(tDisp(temp).rounded()))|\(Int(power.rounded()))"
-        } else {
-            key = "\(Int(tDisp(temp).rounded()))"
+    static func render(_ view: NSView, appearance: NSAppearance, to path: String) {
+        view.layoutSubtreeIfNeeded()
+        let b = view.bounds
+        guard b.width > 0, b.height > 0 else { return }
+        let scale: CGFloat = 2
+        func newRep() -> NSBitmapImageRep? {
+            let r = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(b.width * scale),
+                                     pixelsHigh: Int(b.height * scale), bitsPerSample: 8, samplesPerPixel: 4,
+                                     hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                                     bytesPerRow: 0, bitsPerPixel: 0)
+            r?.size = b.size
+            return r
         }
-        guard key != lastTitle else { return }
-        lastTitle = key
-        guard let btn = item.button else { return }
-        if stale {
-            btn.attributedTitle = NSAttributedString()
-            btn.title = "–°"
-            return
+        var out: NSBitmapImageRep?
+        appearance.performAsCurrentDrawingAppearance {
+            guard let rep = newRep(), let final = newRep(),
+                  let ctx = NSGraphicsContext(bitmapImageRep: final) else { return }
+            view.cacheDisplay(in: b, to: rep)
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = ctx
+            NSColor.windowBackgroundColor.setFill()
+            NSRect(origin: .zero, size: b.size).fill()
+            rep.draw(in: NSRect(origin: .zero, size: b.size), from: .zero, operation: .sourceOver,
+                     fraction: 1, respectFlipped: false, hints: nil)
+            NSGraphicsContext.restoreGraphicsState()
+            out = final
         }
-        if AppDelegate.showPowerInBar() && power > 0 {
-            // 主次字号：温度 11pt 半粗为主，功耗 8pt 为辅
-            let pTop = NSMutableParagraphStyle()
-            pTop.maximumLineHeight = 12; pTop.minimumLineHeight = 12; pTop.alignment = .center
-            let pBot = NSMutableParagraphStyle()
-            pBot.maximumLineHeight = 9; pBot.minimumLineHeight = 9; pBot.alignment = .center
-            let attr = NSMutableAttributedString()
-            attr.append(NSAttributedString(
-                string: "\(Int(tDisp(temp).rounded()))°\n",
-                attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold),
-                             .paragraphStyle: pTop, .baselineOffset: -3]))
-            attr.append(NSAttributedString(
-                string: "\(Int(power.rounded()))W",
-                attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 8, weight: .medium),
-                             .paragraphStyle: pBot, .baselineOffset: -3]))
-            btn.title = ""
-            btn.attributedTitle = attr
-        } else {
-            btn.attributedTitle = NSAttributedString()
-            btn.title = "\(Int(tDisp(temp).rounded()))°"
+        if let data = out?.representation(using: .png, properties: [:]) {
+            try? data.write(to: URL(fileURLWithPath: path))
         }
     }
-
-    func writeCmd(_ verb: String) {
-        try? verb.write(toFile: cmdPath, atomically: true, encoding: .utf8)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
-            self?.refresh()
-            self?.chart.reload()
-        }
-    }
-
-    @objc func cmdResume() { writeCmd("resume") }
-    @objc func cmdPause()  { writeCmd("pause") }
-    @objc func cmdMax()    { writeCmd("max") }
-    @objc func quit()      { NSApp.terminate(nil) }
 }
 
 let app = NSApplication.shared

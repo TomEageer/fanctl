@@ -22,6 +22,7 @@ def run(watts_seq, low_range, t0=45.0):
     f.handle_command = lambda: None
     f.save_model = lambda *a, **k: None
     f.smc_manual_mode = lambda: True
+    f.read_smc_status = lambda: (st["rpm"], 1)
     T = t0; trace = []
     for W in watts_seq:
         f.read_power_watts = lambda w=W: w

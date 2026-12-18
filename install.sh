@@ -1,6 +1,9 @@
 #!/bin/bash
 # 源码安装：把构建产物摆成资源目录，交给规范安装器执行（与 App 内安装同一实现）
 set -euo pipefail
+# 以 root 运行的脚本不信任继承来的 PATH（被替换/包装过的 rm、install 等会改变行为甚至中断安装）
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+unset -f rm cp ln install chown chmod mkdir 2>/dev/null || true   # 同理：不继承调用方导出的同名 shell 函数
 [ "$(id -u)" = 0 ] || { echo "请用 sudo 运行：sudo ./install.sh"; exit 1; }
 cd "$(dirname "$0")"
 [ -f build/smcfan ] || { echo "请先 make"; exit 1; }

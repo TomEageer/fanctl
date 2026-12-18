@@ -4,6 +4,9 @@
 # 资源目录需包含: smcfan fanctld.py fanctl uninstall.sh io.fanctl.daemon.plist
 #                io.fanctl.restore.plist [macmon]
 set -euo pipefail
+# 以 root 运行的脚本不信任继承来的 PATH（被替换/包装过的 rm、install 等会改变行为甚至中断安装）
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+unset -f rm cp ln install chown chmod mkdir 2>/dev/null || true   # 同理：不继承调用方导出的同名 shell 函数
 
 RES="${1:-}"
 [ -d "$RES" ] || { echo "错误：资源目录不存在：$RES"; exit 1; }
@@ -20,8 +23,14 @@ if ! /usr/bin/python3 -c 'pass' >/dev/null 2>&1; then
 fi
 
 # --- 目录：root 拥有且非 root 不可写（守护进程会校验，不合规将拒绝运行） -----
+[ -L "$RUNDIR/cmd" ] && rm -f "$RUNDIR/cmd"          # 通道被换成符号链接：删掉重建，绝不跟随
 install -d -o root -g wheel -m 755 "$LIBEXEC" "$RUNDIR"
 install -d -o root -g admin -m 770 "$RUNDIR/cmd"      # 命令通道：仅管理员组可投递
+# BSD 的 install -d 对"已经存在"的目录不改属主/属组/权限。旧版本或迁移助手留下的
+# 目录（实例：cmd 属组成了 wheel）会让界面与命令行的指令全部送不进来，必须显式纠正。
+chown root:wheel "$LIBEXEC" "$RUNDIR" && chmod 755 "$LIBEXEC" "$RUNDIR"
+chown root:admin "$RUNDIR/cmd" && chmod 770 "$RUNDIR/cmd"
+rm -f "$RUNDIR/cmd/cmd"                              # 不让升级前滞留的旧指令在新服务里生效
 
 # --- 二进制与脚本 ------------------------------------------------------------
 install -o root -g wheel -m 755 "$RES/smcfan"        "$LIBEXEC/smcfan"

@@ -1,6 +1,6 @@
-VERSION := 2.7.1
+VERSION := 2.8.0
 
-.PHONY: all install uninstall clean dist
+.PHONY: all install uninstall clean dist test
 
 all: build/smcfan build/Fanctl.app
 
@@ -29,6 +29,13 @@ build/Fanctl.app: menubar/main.swift menubar/Info.plist build/smcfan bin/fanctl 
 dist: all
 	cd build && ditto -c -k --keepParent Fanctl.app Fanctl-$(VERSION).zip && cp Fanctl-$(VERSION).zip Fanctl.zip
 	@echo "== build/Fanctl-$(VERSION).zip (+ 固定名 Fanctl.zip，发版时两个都上传保持官网直链常青)"
+
+# 离线测试：模拟硬件，不需要 root，不碰真实风扇
+test:
+	python3 tests/test_fan_mode.py
+	python3 tests/test_ownership.py
+	python3 tests/test_smcfan_unlock.py
+	python3 tests/test_lowrange.py
 
 install: all
 	sudo ./install.sh

@@ -2,6 +2,9 @@
 # fanctl 卸载器 — 顺序固定：先交还风扇控制，再停服务，最后删文件
 # 用法: sudo uninstall.sh [--keep-app]
 [ "$(id -u)" = 0 ] || { echo "请用 sudo 运行"; exit 1; }
+# 以 root 运行的脚本不信任继承来的 PATH（被替换/包装过的 rm、install 等会改变行为甚至中断安装）
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+unset -f rm cp ln install chown chmod mkdir 2>/dev/null || true   # 同理：不继承调用方导出的同名 shell 函数
 REAL_USER="${SUDO_USER:-$(stat -f %Su /dev/console)}"
 REAL_HOME=$(eval echo "~$REAL_USER")
 REAL_UID=$(id -u "$REAL_USER")

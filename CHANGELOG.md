@@ -8,6 +8,32 @@ available as a git tag.
 
 ---
 
+## 2.8.0 — Holding control on M3/M4 · 拿稳 M3/M4 的风扇控制权
+
+**EN**
+- **Root fix for "fans ramp up, suddenly stop, machine cooks, repeat" on M3/M4.** macOS's thermal manager (`thermalmonitord`) guards the fan keys on this generation: a plain write of `F%dMd=1` appears to succeed, then is taken back minutes later (mode reads `3`, target `0`, fans stop). `smcfan` now sets the `Ftst` unlock flag before taking manual mode and clears it — after restoring the mode keys — when handing fans back, the same sequence exelban/stats uses. Machines without the key (M5) are unaffected. Field data from a Mac15,7 that motivated this: 676 engages and 236 "system holds fan control" events in 10 days; in one captured episode the fans sat at 0 RPM for 205 s while the CPU went from 51 °C to 76 °C.
+- **The daemon no longer lies about being in control.** After a reclaim it kept `manual=True`, kept integrating, logged "engage"/RPM lines for writes that had failed, and reported "Smart Control · 5349 RPM" while the fans were stopped. Ownership is now reconciled every tick (one `smcfan status` call), failed writes clear the controller state, the status file says `degraded`, and re-engagement happens in the same tick instead of after up to 60 s plus a back-off that grew to 180 s (now capped at 60 s, with a cool-off if control keeps being reclaimed).
+- **"Restore System Control" now sticks.** It used to be silently cancelled by unplugging the charger once (the battery branch reset the override) and by any daemon restart or reboot. Pause is persisted; the daemon also re-checks that the hardware really is back in system hands. Manual speed survives battery/sleep but deliberately not a restart.
+- **Quitting the menu bar app hands the fans back** (new `appquit` / `applaunch` verbs; a setting keeps the old headless behaviour).
+- **Commands are consumed first thing every tick**, including during back-off and on battery. Previously the UI was dead for as long as the system held the fans.
+- **Command channel self-repair.** The daemon enforces `root:admin 0770` on the command directory at startup and the installer no longer relies on `install -d` (which leaves an existing directory's group untouched). A wrong group meant every UI action was dropped without any error.
+- Installer/uninstaller scripts no longer trust the caller's `PATH` or exported shell functions.
+- **Temperature watchdog.** With the thermal manager yielded, a stalled sampler would have left the fans frozen at the last written speed. The sampler is now read with a timeout and fans are handed back after 30 s without data.
+- Fewer processes per tick: AC detection and power share one `ioreg` call (no more `pmset` every 3 s); fan speed and mode come from one `smcfan status` call. Log rotation keeps the previous file instead of truncating. `status.json` carries the daemon version so the app can tell when the service needs updating.
+- Tests: `make test` — 49 offline cases against simulated hardware, including a mock SMC backend for `smcfan` that models M1/M2, strict and lazy M3/M4, and M5. Verified on MacBook Pro M3 (Mac15,7), macOS 27.2.1: before the fix a 20-minute capture showed the fans taken away for 46% of the time (three episodes of 146–213 s at 0 RPM, CPU peaking at 80.5 °C); after it, 20 minutes at the same load with zero reclaims, mode held at manual throughout, CPU peaking at 62.4 °C. Other M3/M4 models have not been tested.
+
+**中文**
+- **根治 M3/M4 上"风扇转起来→突然停转→机器发烫→再转起来"的循环。** 这一代机型的系统热管理（`thermalmonitord`）保护着风扇键：直接写 `F%dMd=1` 看起来成功，几分钟后被收回（模式读出 `3`、目标转速 `0`、风扇停转）。`smcfan` 现在接管前先置 `Ftst` 解锁标志，交还时先还模式键、再清标志，做法与 exelban/stats 一致；没有该键的机型（M5）不受影响。促成这次修复的真机数据（Mac15,7）：10 天里 676 次接管、236 次"系统持有风扇控制"；抓到的一段里风扇 0 转持续 205 秒，CPU 从 51°C 升到 76°C。
+- **守护进程不再谎报"我在控制"。** 被收回后旧版仍认为自己在手动控制、积分照常累加、写失败也照记"engage/转速"日志，风扇停着却对外报告"智能调速 · 5349 转"。现在每拍对账（一次 `smcfan status`），写失败即清空控制器状态，状态文件如实报告 `degraded`，并在发现的同一拍重新接管（旧版最长 60 秒才发现，退避还会涨到 180 秒；现上限 60 秒，反复被收回时暂歇）。
+- **"恢复系统调度"真的生效了。** 旧版拔一次电源就被悄悄取消（电池分支无条件清掉了暂停），服务重启/电脑重启也会取消。暂停现在落盘保存，并会复核硬件确实已回到系统手里。手动定速在电池/睡眠后保留，但有意不跨重启保留。
+- **退出菜单栏应用即交还风扇**（新增 `appquit` / `applaunch` 指令；可在设置里改回"退出后继续后台控温"）。
+- **每拍第一件事就是取指令**，退避期和电池期间也一样。旧版在系统持有风扇期间界面完全没反应。
+- **命令通道自修复。** 守护进程启动时强制把命令目录纠正为 `root:admin 0770`，安装脚本也不再依赖 `install -d`（它不会改已存在目录的属组）。属组不对时，界面上的所有操作都会被静默丢弃。
+- 安装/卸载脚本不再信任调用方的 `PATH` 与导出的同名 shell 函数。
+- **温度断流看门狗。** 系统热管理让出之后，采样器一旦卡住，风扇就会定格在最后写入的转速。现在带超时读取，30 秒没有温度数据即把风扇交还系统。
+- 每拍少起进程：是否插电与功耗共用一次 `ioreg`（不再每 3 秒跑一次 `pmset`），转速与模式合并为一次 `smcfan status`。日志超限改为轮转保留上一份。`status.json` 带上服务版本，应用据此提示更新后台服务。
+- 测试：`make test`，49 个离线用例，含一个模拟 SMC 后端（M1/M2、严格/宽松两种 M3/M4、M5）。已在 MacBook Pro M3（Mac15,7）、macOS 27.2.1 上验证：修复前抓取 20 分钟，46% 的时间风扇被系统收走（三段 146–213 秒 0 转，CPU 最高 80.5°C）；修复后同等负载 20 分钟零次被收回，全程保持手动档，CPU 最高 62.4°C。其他 M3/M4 机型尚未实测。
+
 ## 2.7.1 — M5 Max fan control · M5 Max 控扇适配
 
 **EN**
